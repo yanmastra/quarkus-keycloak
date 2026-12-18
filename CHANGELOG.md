@@ -5,6 +5,19 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [quarkus-mcp-oauth 0.1.0] — 2026-12-18
+
+### Added
+
+- New extension `quarkus-mcp-oauth`: lets AI apps use an application over MCP, as one user inside one tenant: the
+  tables, the token check on the MCP endpoint, app registration (and Client ID Metadata Documents), a consent page,
+  token, refresh and revocation endpoints, rate limits and a cleanup job. See `docs/mcp-oauth.md`.
+- Client ID Metadata Documents that list `none` among their `token_endpoint_auth_methods_supported` are accepted as
+  public clients, even when the older single `token_endpoint_auth_method` prefers another method. ChatGPT publishes
+  `["none", "private_key_jwt"]` and prefers `private_key_jwt`; it then signs in with PKCE only.
+
+---
+
 ## [4.1.4] — 2026-05-19
 
 ### Fixed

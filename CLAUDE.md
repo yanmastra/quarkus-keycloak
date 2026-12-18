@@ -66,6 +66,7 @@ Extensions follow the **Quarkus extension structure** with `deployment/` + `runt
 - **quarkus-authentication** — JWT generation/validation, cookie sessions, bearer token auth. **Cannot** be combined with quarkus-authorization (conflicting auth beans)
 - **quarkus-authorization** — Keycloak-specific bearer token validation and policy enforcement
 - **quarkus-microservices-common** — Auto-generates 5 CRUD REST endpoints per entity. Converts query params to HQL for filtering, sorting, and pagination. Key base classes: `BaseEntity`, `BaseDto`, `BaseRepository`
+- **quarkus-mcp-oauth** — Token check and tables for AI apps connecting over MCP (`docs/mcp-oauth.md`). Depends on quarkus-authentication. Its tests run on every `mvn install` and need Docker; don't skip them when releasing
 - **media-file-manager** — (Planned) Media file management extension, currently incomplete
 
 ### Services pattern (services/)
