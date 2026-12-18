@@ -6,7 +6,7 @@
     <parent>
         <groupId>io.yanmastra</groupId>
         <artifactId>quarkus-redis-cache-parent</artifactId>
-        <version>4.3.0</version>
+        <version>1.0.1</version>
     </parent>
     <artifactId>quarkus-redis-cache-deployment</artifactId>
     <name>redis-cache - Deployment</name>

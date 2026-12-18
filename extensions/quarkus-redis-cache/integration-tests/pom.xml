@@ -6,7 +6,7 @@
     <parent>
         <groupId>io.yanmastra</groupId>
         <artifactId>quarkus-redis-cache-parent</artifactId>
-        <version>4.3.0</version>
+        <version>1.0.1</version>
     </parent>
     <artifactId>quarkus-redis-cache-integration-tests</artifactId>
     <name>redis-cache - Integration Tests</name>
@@ -20,7 +20,7 @@
         <dependency>
             <groupId>io.yanmastra</groupId>
             <artifactId>quarkus-authentication</artifactId>
-            <version>${project.version}</version>
+            <version>4.3.1</version>
         </dependency>
         <dependency>
             <groupId>io.quarkus</groupId>
