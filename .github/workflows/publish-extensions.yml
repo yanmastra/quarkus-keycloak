@@ -20,6 +20,8 @@ on:
           - quarkus-microservices-common
           - quarkus-error-mail-notification
           - quarkus-media-file-manager
+          - quarkus-mcp-oauth
+          - quarkus-redis-cache
 
 jobs:
   detect-changes:
@@ -31,6 +33,8 @@ jobs:
       quarkus-microservices-common: ${{ steps.result.outputs.quarkus-microservices-common }}
       quarkus-error-mail-notification: ${{ steps.result.outputs.quarkus-error-mail-notification }}
       quarkus-media-file-manager: ${{ steps.result.outputs.quarkus-media-file-manager }}
+      quarkus-mcp-oauth: ${{ steps.result.outputs.quarkus-mcp-oauth }}
+      quarkus-redis-cache: ${{ steps.result.outputs.quarkus-redis-cache }}
     steps:
       - uses: actions/checkout@v4
 
@@ -52,13 +56,17 @@ jobs:
               - 'extensions/quarkus-error-mail-notification/**'
             quarkus-media-file-manager:
               - 'extensions/quarkus-media-file-manager/**'
+            quarkus-mcp-oauth:
+              - 'extensions/quarkus-mcp-oauth/**'
+            quarkus-redis-cache:
+              - 'extensions/quarkus-redis-cache/**'
 
       - name: Resolve which extensions to publish
         id: result
         run: |
           if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
             EXT="${{ inputs.extension }}"
-            for name in quarkus-base quarkus-authentication quarkus-authorization quarkus-microservices-common quarkus-error-mail-notification quarkus-media-file-manager; do
+            for name in quarkus-base quarkus-authentication quarkus-authorization quarkus-microservices-common quarkus-error-mail-notification quarkus-media-file-manager quarkus-mcp-oauth quarkus-redis-cache; do
               if [ "$EXT" = "all" ] || [ "$EXT" = "$name" ]; then
                 echo "${name}=true" >> "$GITHUB_OUTPUT"
               else
@@ -72,6 +80,8 @@ jobs:
             echo "quarkus-microservices-common=${{ steps.changes.outputs.quarkus-microservices-common }}" >> "$GITHUB_OUTPUT"
             echo "quarkus-error-mail-notification=${{ steps.changes.outputs.quarkus-error-mail-notification }}" >> "$GITHUB_OUTPUT"
             echo "quarkus-media-file-manager=${{ steps.changes.outputs.quarkus-media-file-manager }}" >> "$GITHUB_OUTPUT"
+            echo "quarkus-mcp-oauth=${{ steps.changes.outputs.quarkus-mcp-oauth }}" >> "$GITHUB_OUTPUT"
+            echo "quarkus-redis-cache=${{ steps.changes.outputs.quarkus-redis-cache }}" >> "$GITHUB_OUTPUT"
           fi
 
   publish-quarkus-base:
@@ -437,4 +447,168 @@ jobs:
             --title "quarkus-media-file-manager ${{ steps.check_version.outputs.version }}" \
             --notes "Published quarkus-media-file-manager ${{ steps.check_version.outputs.version }} to GitHub Packages." \
             --latest \
+            2>/dev/null || echo "Release $TAG already exists, skipping."
+
+  # Needs quarkus-authentication (which needs quarkus-base): both are built locally from this repo first, so the
+  # versions in the extension's pom must match theirs. integration-tests runs the tests but is never deployed
+  # (maven.deploy.skip).
+  publish-quarkus-mcp-oauth:
+    needs: [detect-changes, publish-quarkus-base, publish-quarkus-authentication]
+    if: |
+      always() &&
+      needs.detect-changes.outputs.quarkus-mcp-oauth == 'true' &&
+      (needs.publish-quarkus-base.result == 'success' || needs.publish-quarkus-base.result == 'skipped') &&
+      (needs.publish-quarkus-authentication.result == 'success' || needs.publish-quarkus-authentication.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+      - name: Check if version already published
+        id: check_version
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(mvn -N help:evaluate -Dexpression=project.version -q -DforceStdout)
+          ARTIFACT_ID=quarkus-mcp-oauth
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          URL="https://maven.pkg.github.com/${{ github.repository }}/io/yanmastra/${ARTIFACT_ID}/${VERSION}/${ARTIFACT_ID}-${VERSION}.pom"
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" -u "${GITHUB_ACTOR}:${GITHUB_TOKEN}" "$URL")
+          if [ "$STATUS" = "200" ]; then
+            echo "$ARTIFACT_ID:$VERSION is already published, skipping build/publish."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "$ARTIFACT_ID:$VERSION not found (HTTP $STATUS), will publish."
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+        working-directory: extensions/quarkus-mcp-oauth
+      - name: Refuse a snapshot version
+        if: steps.check_version.outputs.exists != 'true'
+        run: |
+          case "${{ steps.check_version.outputs.version }}" in
+            *-SNAPSHOT) echo "Set a release version before publishing"; exit 1 ;;
+          esac
+      - name: Generate settings.xml
+        if: steps.check_version.outputs.exists != 'true'
+        run: |
+          cat > $GITHUB_WORKSPACE/settings.xml << 'SETTINGS'
+          <settings>
+            <servers>
+              <server>
+                <id>github</id>
+                <username>${env.GITHUB_ACTOR}</username>
+                <password>${env.GITHUB_TOKEN}</password>
+              </server>
+            </servers>
+          </settings>
+          SETTINGS
+      - name: Install quarkus-base locally
+        if: steps.check_version.outputs.exists != 'true'
+        run: mvn -B install -DskipTests
+        working-directory: extensions/quarkus-base
+      - name: Install quarkus-authentication locally
+        if: steps.check_version.outputs.exists != 'true'
+        run: mvn -B install -DskipTests
+        working-directory: extensions/quarkus-authentication
+      - name: Test, build and publish
+        if: steps.check_version.outputs.exists != 'true'
+        # Not -DskipTests: the release runs the extension's tests (they start PostgreSQL in Docker, which the runner has).
+        run: mvn -B deploy -s $GITHUB_WORKSPACE/settings.xml
+        working-directory: extensions/quarkus-mcp-oauth
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create GitHub Release
+        if: steps.check_version.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="quarkus-mcp-oauth-v${{ steps.check_version.outputs.version }}"
+          gh release create "$TAG" \
+            --title "quarkus-mcp-oauth ${{ steps.check_version.outputs.version }}" \
+            --notes "Published quarkus-mcp-oauth ${{ steps.check_version.outputs.version }} to GitHub Packages. See CHANGELOG.md." \
+            --latest=false \
+            2>/dev/null || echo "Release $TAG already exists, skipping."
+
+  # Needs quarkus-base, built locally from this repo first, so the quarkus-base version in the extension's runtime pom
+  # must match it. Only deployment and runtime are deployed: integration-tests is not a module of the parent pom
+  # (its tests need Docker for Redis and run separately).
+  publish-quarkus-redis-cache:
+    needs: [detect-changes, publish-quarkus-base]
+    if: |
+      always() &&
+      needs.detect-changes.outputs.quarkus-redis-cache == 'true' &&
+      (needs.publish-quarkus-base.result == 'success' || needs.publish-quarkus-base.result == 'skipped')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          java-version: '21'
+          distribution: 'temurin'
+      - name: Check if version already published
+        id: check_version
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          VERSION=$(mvn -N help:evaluate -Dexpression=project.version -q -DforceStdout)
+          ARTIFACT_ID=quarkus-redis-cache
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          URL="https://maven.pkg.github.com/${{ github.repository }}/io/yanmastra/${ARTIFACT_ID}/${VERSION}/${ARTIFACT_ID}-${VERSION}.pom"
+          STATUS=$(curl -s -o /dev/null -w "%{http_code}" -u "${GITHUB_ACTOR}:${GITHUB_TOKEN}" "$URL")
+          if [ "$STATUS" = "200" ]; then
+            echo "$ARTIFACT_ID:$VERSION is already published, skipping build/publish."
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "$ARTIFACT_ID:$VERSION not found (HTTP $STATUS), will publish."
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+          fi
+        working-directory: extensions/quarkus-redis-cache
+      - name: Refuse a snapshot version
+        if: steps.check_version.outputs.exists != 'true'
+        run: |
+          case "${{ steps.check_version.outputs.version }}" in
+            *-SNAPSHOT) echo "Set a release version before publishing"; exit 1 ;;
+          esac
+      - name: Generate settings.xml
+        if: steps.check_version.outputs.exists != 'true'
+        run: |
+          cat > $GITHUB_WORKSPACE/settings.xml << 'SETTINGS'
+          <settings>
+            <servers>
+              <server>
+                <id>github</id>
+                <username>${env.GITHUB_ACTOR}</username>
+                <password>${env.GITHUB_TOKEN}</password>
+              </server>
+            </servers>
+          </settings>
+          SETTINGS
+      - name: Install quarkus-base locally
+        if: steps.check_version.outputs.exists != 'true'
+        run: mvn -B install -DskipTests
+        working-directory: extensions/quarkus-base
+      - name: Build and publish
+        if: steps.check_version.outputs.exists != 'true'
+        run: mvn -B deploy -DskipTests -s $GITHUB_WORKSPACE/settings.xml
+        working-directory: extensions/quarkus-redis-cache
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+      - name: Create GitHub Release
+        if: steps.check_version.outputs.exists != 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="quarkus-redis-cache-v${{ steps.check_version.outputs.version }}"
+          gh release create "$TAG" \
+            --title "quarkus-redis-cache ${{ steps.check_version.outputs.version }}" \
+            --notes "Published quarkus-redis-cache ${{ steps.check_version.outputs.version }} to GitHub Packages. See CHANGELOG.md." \
+            --latest=false \
             2>/dev/null || echo "Release $TAG already exists, skipping."

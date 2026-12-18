@@ -21,5 +21,6 @@ infra/docker/nginx/nginx.conf
 infra/docker/keycloak/Dockerfile
 infra/docker/keycloak/**.keystore
 **/deployed-dependencies/**
-**/.minio-data/
+infra/docker/.minio-data/
 quarkus-media-file-manager
+infra/docker/.redis-data/
