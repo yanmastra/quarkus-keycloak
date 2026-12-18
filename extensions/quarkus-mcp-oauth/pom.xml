@@ -23,7 +23,7 @@
     <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
     <quarkus.version>3.33.3.1</quarkus.version>
     <quarkus-mcp-server.version>2.0.4</quarkus-mcp-server.version>
-    <quarkus-authentication.version>4.2.4</quarkus-authentication.version>
+    <quarkus-authentication.version>4.3.1</quarkus-authentication.version>
     <surefire-plugin.version>3.5.3</surefire-plugin.version>
   </properties>
   <dependencyManagement>
