@@ -69,6 +69,7 @@ Extensions follow the **Quarkus extension structure** with `deployment/` + `runt
 - **quarkus-authorization** — Keycloak-specific bearer token validation and policy enforcement
 - **quarkus-redis-cache** — Optional: keeps the `KeyValueCacheUtils` cache in Redis (Quarkus Redis client) and migrates existing local files to Redis and back. Adding the dependency is all a service needs; see `docs/redis-cache.md`
 - **quarkus-microservices-common** — Auto-generates 5 CRUD REST endpoints per entity. Converts query params to HQL for filtering, sorting, and pagination. Key base classes: `BaseEntity`, `BaseDto`, `BaseRepository`
+- **quarkus-mcp-oauth** — Token check and tables for AI apps connecting over MCP (`docs/mcp-oauth.md`). Depends on quarkus-authentication. Its tests run on every `mvn install` and need Docker; don't skip them when releasing
 - **media-file-manager** — (Planned) Media file management extension, currently incomplete
 
 ### Services pattern (services/)

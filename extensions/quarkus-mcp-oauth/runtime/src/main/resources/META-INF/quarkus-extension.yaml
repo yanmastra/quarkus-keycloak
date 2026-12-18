@@ -1,0 +1,2 @@
+name: quarkus-mcp-oauth
+description: Lets AI apps connect to an application over MCP, as one user inside one tenant.
