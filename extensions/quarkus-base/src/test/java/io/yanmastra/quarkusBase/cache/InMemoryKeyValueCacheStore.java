@@ -6,6 +6,7 @@ import java.util.LinkedHashMap;
 import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.concurrent.atomic.AtomicInteger;
 
 /** Stand-in for a remote store (e.g. Redis) so migration logic can be tested without one. */
 public class InMemoryKeyValueCacheStore implements KeyValueCacheStore {
@@ -18,14 +19,18 @@ public class InMemoryKeyValueCacheStore implements KeyValueCacheStore {
     /** When set, putAllIfAbsent fails for this cache name. */
     public String failOnCache = null;
 
+    /** Number of {@link #get} calls, to check how often a cache reaches the store. */
+    public final AtomicInteger getCalls = new AtomicInteger();
+
     @Override
     public String get(String cacheName, String key) {
+        getCalls.incrementAndGet();
         Map<String, String> cache = data.get(cacheName);
         return cache == null ? null : cache.get(key);
     }
 
     @Override
-    public void put(String cacheName, String key, String value) {
+    public void put(String cacheName, String key , String value) {
         data.computeIfAbsent(cacheName, k -> new ConcurrentHashMap<>()).put(key, value);
     }
 

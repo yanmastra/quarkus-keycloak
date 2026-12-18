@@ -1,6 +1,7 @@
 package io.yanmastra.quarkusBase.utils;
 
 import io.yanmastra.quarkusBase.cache.FileKeyValueCacheStore;
+import io.yanmastra.quarkusBase.cache.HotCacheSettings;
 import io.yanmastra.quarkusBase.cache.InMemoryKeyValueCacheStore;
 import org.junit.jupiter.api.AfterAll;
 import org.junit.jupiter.api.AfterEach;
@@ -9,6 +10,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
 import java.nio.file.Path;
+import java.time.Duration;
 import java.util.Set;
 import java.util.UUID;
 
@@ -41,6 +43,9 @@ class KeyValueCacheUtilsTest {
     @AfterEach
     void backToFiles() {
         KeyValueCacheUtils.unregisterStore(remote);
+        KeyValueCacheUtils.unregisterHotCache(cache);
+        KeyValueCacheUtils.unregisterTtlCache(cache);
+        KeyValueCacheUtils.configureHotCache(HotCacheSettings.defaults());
     }
 
     private FileKeyValueCacheStore files() {
@@ -163,5 +168,197 @@ class KeyValueCacheUtilsTest {
 
         assertEquals("v", KeyValueCacheUtils.findCache(cache, "k"), "must keep serving from files");
         assertNull(remote.get(cache, "k"));
+    }
+
+    // --- hot cache ---
+
+    @Test
+    void aHotCacheServesRepeatedReadsFromMemory() {
+        KeyValueCacheUtils.registerStore(remote);
+        KeyValueCacheUtils.registerHotCache(cache);
+        KeyValueCacheUtils.saveCache(cache, "k", "v");
+        remote.getCalls.set(0);
+
+        for (int i = 0; i < 5; i++) assertEquals("v", KeyValueCacheUtils.findCache(cache, "k"));
+        assertEquals("v", KeyValueCacheUtils.findCacheAsync(cache, "k").await().indefinitely());
+
+        assertEquals(0, remote.getCalls.get(), "a value just written must be served from memory");
+    }
+
+    @Test
+    void aValueMissingFromMemoryIsLoadedOnceAndThenKept() {
+        KeyValueCacheUtils.registerStore(remote);
+        KeyValueCacheUtils.registerHotCache(cache);
+        remote.put(cache, "k", "written-by-another-instance");
+        remote.getCalls.set(0);
+
+        assertEquals("written-by-another-instance", KeyValueCacheUtils.findCache(cache, "k"));
+        assertEquals("written-by-another-instance", KeyValueCacheUtils.findCache(cache, "k"));
+
+        assertEquals(1, remote.getCalls.get());
+    }
+
+    @Test
+    void aMissingValueIsNotKeptAsMissing() {
+        KeyValueCacheUtils.registerStore(remote);
+        KeyValueCacheUtils.registerHotCache(cache);
+
+        assertNull(KeyValueCacheUtils.findCache(cache, "k"));
+        remote.put(cache, "k", "v");
+        assertEquals("v", KeyValueCacheUtils.findCache(cache, "k"));
+    }
+
+    @Test
+    void aChangeByAnotherInstanceIsSeenAfterTheCheckInterval() throws InterruptedException {
+        KeyValueCacheUtils.configureHotCache(new HotCacheSettings(
+                Duration.ofMinutes(10), Duration.ofMillis(50), 20L * 1024 * 1024, Duration.ofMinutes(1)));
+        KeyValueCacheUtils.registerStore(remote);
+        KeyValueCacheUtils.registerHotCache(cache);
+        KeyValueCacheUtils.saveCache(cache, "changed", "old");
+        KeyValueCacheUtils.saveCache(cache, "removed", "v");
+
+        remote.put(cache, "changed", "new");   // another instance changes ...
+        remote.remove(cache, "removed");       // ... and removes, directly in the shared store
+        assertEquals("old", KeyValueCacheUtils.findCache(cache, "changed"), "within the interval: memory copy");
+        assertEquals("v", KeyValueCacheUtils.findCache(cache, "removed"), "within the interval: memory copy");
+
+        Thread.sleep(100);
+        assertEquals("new", KeyValueCacheUtils.findCache(cache, "changed"));
+        assertNull(KeyValueCacheUtils.findCache(cache, "removed"));
+        assertNull(KeyValueCacheUtils.findCacheAsync(cache, "removed").await().indefinitely());
+    }
+
+    @Test
+    void writesAndRemovesUpdateTheMemoryCopy() {
+        KeyValueCacheUtils.registerStore(remote);
+        KeyValueCacheUtils.registerHotCache(cache);
+
+        KeyValueCacheUtils.saveCache(cache, "k", "v1");
+        KeyValueCacheUtils.saveCache(cache, "k", "v2");
+        assertEquals("v2", KeyValueCacheUtils.findCache(cache, "k"));
+
+        KeyValueCacheUtils.removeCache(cache, "k");
+        assertNull(KeyValueCacheUtils.findCache(cache, "k"));
+
+        KeyValueCacheUtils.saveCacheAsync(cache, "k", "v3").await().indefinitely();
+        assertEquals("v3", KeyValueCacheUtils.findCache(cache, "k"));
+        KeyValueCacheUtils.removeCacheAsync(cache, "k").await().indefinitely();
+        assertNull(KeyValueCacheUtils.findCacheAsync(cache, "k").await().indefinitely());
+    }
+
+    @Test
+    void switchingStoreDropsTheMemoryCopies() {
+        KeyValueCacheUtils.registerHotCache(cache);
+        KeyValueCacheUtils.saveCache(cache, "k", "in-files");
+        remote.put(cache, "k", "in-remote"); // newer value already in the new store; migration keeps it
+
+        KeyValueCacheUtils.registerStore(remote);
+
+        assertEquals("in-remote", KeyValueCacheUtils.findCache(cache, "k"));
+    }
+
+    @Test
+    void unregisteringAHotCacheKeepsTheStoredValues() {
+        KeyValueCacheUtils.registerStore(remote);
+        KeyValueCacheUtils.registerHotCache(cache);
+        KeyValueCacheUtils.saveCache(cache, "k", "v");
+
+        KeyValueCacheUtils.unregisterHotCache(cache);
+
+        assertEquals("v", remote.get(cache, "k"));
+        remote.getCalls.set(0);
+        assertEquals("v", KeyValueCacheUtils.findCache(cache, "k"));
+        assertEquals(1, remote.getCalls.get(), "no longer served from memory");
+    }
+
+    // --- TTL caches ---
+
+    private void expireNow(String key) {
+        remote.put(cache, key + KeyValueCacheUtils.EXPIRY_KEY_SUFFIX, "1");
+    }
+
+    @Test
+    void aValueSavedWithATtlIsReturnedUntilItExpires() {
+        KeyValueCacheUtils.registerStore(remote);
+        KeyValueCacheUtils.registerTtlCache(cache);
+
+        KeyValueCacheUtils.saveCache(cache, "k", "v", Duration.ofMinutes(5));
+        assertEquals("v", KeyValueCacheUtils.findCache(cache, "k"));
+        assertNotNull(remote.get(cache, "k" + KeyValueCacheUtils.EXPIRY_KEY_SUFFIX), "expiry kept as a second key");
+
+        expireNow("k");
+        assertNull(KeyValueCacheUtils.findCache(cache, "k"));
+        assertNull(remote.get(cache, "k"), "an expired value is removed from the store");
+        assertNull(remote.get(cache, "k" + KeyValueCacheUtils.EXPIRY_KEY_SUFFIX), "and so is its expiry");
+    }
+
+    @Test
+    void anExpiredValueIsRemovedByTheAsyncReadToo() {
+        KeyValueCacheUtils.registerStore(remote);
+        KeyValueCacheUtils.registerTtlCache(cache);
+
+        KeyValueCacheUtils.saveCacheAsync(cache, "k", "v", Duration.ofMinutes(5)).await().indefinitely();
+        assertEquals("v", KeyValueCacheUtils.findCacheAsync(cache, "k").await().indefinitely());
+
+        expireNow("k");
+        assertNull(KeyValueCacheUtils.findCacheAsync(cache, "k").await().indefinitely());
+        assertNull(remote.get(cache, "k"));
+    }
+
+    @Test
+    void theTtlIsNotCheckedInACacheThatIsNotRegisteredForIt() {
+        KeyValueCacheUtils.registerStore(remote);
+
+        KeyValueCacheUtils.saveCache(cache, "k", "v", Duration.ofMinutes(5));
+        expireNow("k");
+        remote.getCalls.set(0);
+
+        assertEquals("v", KeyValueCacheUtils.findCache(cache, "k"));
+        assertEquals(1, remote.getCalls.get(), "no extra read for the expiry");
+    }
+
+    @Test
+    void savingWithoutATtlRemovesAnEarlierExpiry() {
+        KeyValueCacheUtils.registerStore(remote);
+        KeyValueCacheUtils.registerTtlCache(cache);
+
+        KeyValueCacheUtils.saveCache(cache, "k", "v1", Duration.ofMinutes(5));
+        KeyValueCacheUtils.saveCache(cache, "k", "v2");
+
+        assertNull(remote.get(cache, "k" + KeyValueCacheUtils.EXPIRY_KEY_SUFFIX));
+        assertEquals("v2", KeyValueCacheUtils.findCache(cache, "k"));
+    }
+
+    @Test
+    void removingAValueRemovesItsExpiry() {
+        KeyValueCacheUtils.registerStore(remote);
+        KeyValueCacheUtils.registerTtlCache(cache);
+
+        KeyValueCacheUtils.saveCache(cache, "k", "v", Duration.ofMinutes(5));
+        KeyValueCacheUtils.removeCache(cache, "k");
+
+        assertNull(remote.get(cache, "k"));
+        assertNull(remote.get(cache, "k" + KeyValueCacheUtils.EXPIRY_KEY_SUFFIX));
+    }
+
+    @Test
+    void aTtlMustBePositive() {
+        assertThrows(IllegalArgumentException.class, () -> KeyValueCacheUtils.saveCache(cache, "k", "v", Duration.ZERO));
+        assertThrows(IllegalArgumentException.class, () -> KeyValueCacheUtils.saveCache(cache, "k", "v", null));
+        assertThrows(IllegalArgumentException.class,
+                () -> KeyValueCacheUtils.saveCacheAsync(cache, "k", "v", Duration.ofSeconds(-1)).await().indefinitely());
+    }
+
+    @Test
+    void aHotTtlCacheChecksTheExpiryFromMemory() {
+        KeyValueCacheUtils.registerStore(remote);
+        KeyValueCacheUtils.registerHotCache(cache);
+        KeyValueCacheUtils.registerTtlCache(cache);
+
+        KeyValueCacheUtils.saveCache(cache, "k", "v", Duration.ofMinutes(5));
+        remote.getCalls.set(0);
+
+        assertEquals("v", KeyValueCacheUtils.findCache(cache, "k"));
+        assertEquals(0, remote.getCalls.get(), "value and expiry both come from memory");
     }
 }

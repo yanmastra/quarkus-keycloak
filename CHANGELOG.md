@@ -5,6 +5,28 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [4.3.1] / quarkus-media-file-manager 1.0.5 — unreleased
+
+### quarkus-base
+- Hot cache: an in-memory copy in front of the files or Redis, for the caches an application registers with
+  `KeyValueCacheUtils.registerHotCache(name)` (`unregisterHotCache` drops the copies; stored values are not touched)
+  - A value is served from memory while it is younger than the check interval, then read from the store again, so a
+    change or removal made by another instance is seen after at most one check interval
+  - An entry not used for the idle TTL is removed from memory by a sweep that runs during normal cache calls (no
+    background thread); the value stays in the store and is loaded again on the next read
+  - Each hot cache has a memory limit; when it is exceeded, the least recently used entries are removed down to about 90%
+  - Settings are global: `kvcache.hot.idle-ttl` (default `10m`), `kvcache.hot.check-interval` (default `1m`),
+    `kvcache.hot.max-size` per hot cache (default `20MB`), or `KeyValueCacheUtils.configureHotCache(HotCacheSettings)`
+  - Switching the store (`registerStore`/`unregisterStore`) drops all copies
+- Expiring values: `saveCache(name, key, value, Duration ttl)` and `saveCacheAsync(..., ttl)` keep the expiry time as a
+  second key next to the value. It is checked only in caches registered with `registerTtlCache(name)`, so other caches
+  pay no extra read; an expired value is removed with its expiry key, `findCache` returns `null` and a warning is logged.
+  The existing `saveCache(name, key, value)` is unchanged; in a TTL cache it also removes an earlier expiry
+- Restored the JUnit test dependency and surefire 3.5.3, lost in the merge of the Redis branch
+
+### quarkus-media-file-manager 1.0.5
+- Built against `quarkus-base` 4.3.1; all modules now share the parent version (the runtime module pointed at 1.0.3)
+
 ## [4.3.0] / quarkus-media-file-manager 1.0.2 — 2026-09-27
 
 ### quarkus-redis-cache (new)
