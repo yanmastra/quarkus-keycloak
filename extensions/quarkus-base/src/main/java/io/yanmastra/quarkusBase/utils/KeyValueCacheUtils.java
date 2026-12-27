@@ -26,7 +26,8 @@ import java.util.concurrent.ConcurrentHashMap;
  * <p>
  * <b>Hot cache.</b> Caches registered with {@link #registerHotCache(String)} also keep their values in memory, so
  * most reads do not reach the files or Redis. A value is re-read from the store once it is older than the check
- * interval, and dropped from memory when not used for the idle TTL; see {@link HotCacheSettings}. Settings are read
+ * interval (a key that was not found is remembered for the same time), and dropped from memory when not used for
+ * the idle TTL; see {@link HotCacheSettings}. Settings are read
  * from {@code kvcache.hot.*} properties or set with {@link #configureHotCache(HotCacheSettings)}.
  * <p>
  * <b>Expiry.</b> Values never expire unless they are saved with {@link #saveCache(String, String, String, Duration)}
@@ -186,6 +187,7 @@ public class KeyValueCacheUtils {
     private static String read(String cacheName, String key) {
         String fresh = hot.getFresh(cacheName, key);
         if (fresh != null) return fresh;
+        if (hot.isFreshAbsent(cacheName, key)) return null;
         if (!hot.isRegistered(cacheName)) return store().get(cacheName, key);
 
         long started = hot.now();
@@ -204,6 +206,7 @@ public class KeyValueCacheUtils {
     private static Uni<String> readAsync(String cacheName, String key) {
         String fresh = hot.getFresh(cacheName, key);
         if (fresh != null) return Uni.createFrom().item(fresh);
+        if (hot.isFreshAbsent(cacheName, key)) return Uni.createFrom().nullItem();
         if (!hot.isRegistered(cacheName)) return store().getAsync(cacheName, key);
 
         long started = hot.now();

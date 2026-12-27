@@ -4,17 +4,13 @@ import com.fasterxml.jackson.core.type.TypeReference;
 import io.quarkus.test.junit.QuarkusTest;
 import io.yanmastra.authentication.security.AuthenticationService;
 import io.yanmastra.quarkusBase.utils.JsonUtils;
-import jakarta.inject.Inject;
 import jakarta.ws.rs.core.HttpHeaders;
 import org.apache.http.HttpStatus;
-import org.jboss.logging.Logger;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.TestInstance;
 import org.junit.jupiter.api.extension.MediaType;
 
-import java.net.HttpCookie;
-import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.List;
 import java.util.Map;
@@ -26,9 +22,6 @@ import static org.hamcrest.Matchers.empty;
 @QuarkusTest
 @TestInstance(TestInstance.Lifecycle.PER_CLASS)
 public class AuthenticationResourceTest {
-
-    @Inject
-    Logger log;
 
     @Test
     public void testError() {
@@ -71,12 +64,8 @@ public class AuthenticationResourceTest {
                 .when().get("/authentication")
                 .then().statusCode(200).extract().response();
 
-        String cookieToken = response.header(HttpHeaders.SET_COOKIE);
-        List<HttpCookie> cookies = HttpCookie.parse(cookieToken);
-        List<String> cookiesList = new ArrayList<>();
-        for (HttpCookie cookie: cookies) {
-            cookiesList.add(cookie.getName() + "=" + cookie.getValue());
-        }
+        // only the access cookie, so these tests do not pass through a refresh
+        List<String> cookiesList = List.of(TokenRefreshTest.pair(TokenRefreshTest.cookies(response), "auth-identifier"));
         cookieValue = String.join(";", cookiesList);
 
         String json = response.getBody().asString();

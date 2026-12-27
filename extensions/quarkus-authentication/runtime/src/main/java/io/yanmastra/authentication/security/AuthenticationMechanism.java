@@ -1,5 +1,9 @@
 package io.yanmastra.authentication.security;
 
+import jakarta.ws.rs.NotAuthorizedException;
+import org.jose4j.jwt.consumer.InvalidJwtException;
+import java.util.concurrent.CompletionException;
+
 import io.netty.handler.codec.http.HttpResponseStatus;
 import io.quarkus.security.identity.IdentityProviderManager;
 import io.quarkus.security.identity.SecurityIdentity;
@@ -36,6 +40,8 @@ public class AuthenticationMechanism implements HttpAuthenticationMechanism {
 
     @Inject
     Instance<SecurityLifeCycleService> securityLifeCycleService;
+    @Inject
+    Instance<AuthenticationService> authenticationService;
 
     @Override
     public Uni<SecurityIdentity> authenticate(RoutingContext authContext, IdentityProviderManager identityProviderManager) {
@@ -47,31 +53,111 @@ public class AuthenticationMechanism implements HttpAuthenticationMechanism {
             return Uni.createFrom().nullItem();
         }
 
-        // This runs on the event loop, so the cookie session must be read without blocking.
-        return getTokenFromCookie(authContext)
-                .onItem().transformToUni(cookieToken -> {
-                    String token = StringUtils.isBlank(cookieToken) ? getTokenFromHeader(authContext) : cookieToken;
-                    return authenticateWithToken(token, authContext, identityProviderManager);
+        Map<String, String> cookies = CookieSessionUtils.getCookieFromHeader(authContext);
+        String accessCookie = cookies == null ? null : cookies.get(CookieSessionUtils.AUTH_IDENTIFIER);
+        String refreshCookie = cookies == null ? null : cookies.get(CookieSessionUtils.REFRESH_IDENTIFIER);
+        // a value that is not a JWT (e.g. a session id left by an older version) is no access token
+        if (accessCookie != null && accessCookie.indexOf('.') < 0) accessCookie = null;
+
+        if (StringUtils.isNotBlank(accessCookie)) {
+            return authenticateWithToken(accessCookie, true, refreshCookie, authContext, identityProviderManager);
+        }
+        String headerToken = getTokenFromHeader(authContext);
+        if (StringUtils.isNotBlank(headerToken)) {
+            return authenticateWithToken(headerToken, false, null, authContext, identityProviderManager);
+        }
+        // the access cookie expires together with its token, so only the refresh cookie is left
+        if (StringUtils.isNotBlank(refreshCookie)) {
+            return refresh(refreshCookie, authContext, identityProviderManager);
+        }
+        return anonymous();
+    }
+
+    private Uni<SecurityIdentity> authenticateWithToken(String token, boolean fromCookie, String refreshCookie,
+                                                        RoutingContext authContext, IdentityProviderManager identityProviderManager) {
+        UserPrincipal principal;
+        try {
+            principal = (UserPrincipal) jwtParser.parse(token);
+        } catch (Exception e) {
+            if (fromCookie && StringUtils.isNotBlank(refreshCookie) && isExpired(e)) {
+                return refresh(refreshCookie, authContext, identityProviderManager);
+            }
+            if (isExpired(e)) log.debug(e.getMessage(), e);
+            else log.error(e.getMessage(), e);
+            return anonymous();
+        }
+
+        // A header token is checked by SuspendedSessionAugmentor, which also covers other mechanisms
+        if (!fromCookie) return identityOf(principal, authContext, identityProviderManager);
+
+        // Checked here too, so that a logged out browser gets its cookies cleared and can open the login page. This
+        // may run on the event loop, so the list is read without blocking. When it cannot be read the request is not
+        // authenticated; the cookies are kept, so the login works again once the cache is back.
+        return SuspendedSessions.isBlockedAsync(principal.getUserId(), principal.getSessionState(), principal.getAuthTime())
+                .onFailure().invoke(e -> log.error("Could not read the blocked sessions from the cache, refusing the request: " + e.getMessage(), e))
+                .onFailure().recoverWithItem((Boolean) null)
+                .chain(blocked -> {
+                    if (blocked == null) return anonymous();
+                    if (blocked) {
+                        CookieSessionUtils.addCookies(authContext, CookieSessionUtils.removalCookies());
+                        return anonymous();
+                    }
+                    return identityOf(principal, authContext, identityProviderManager);
                 });
     }
 
-    private Uni<SecurityIdentity> authenticateWithToken(String token, RoutingContext authContext, IdentityProviderManager identityProviderManager) {
-        if (StringUtils.isNotBlank(token)) {
-            try {
-                UserPrincipal principal = (UserPrincipal) jwtParser.parse(token);
-                principal.setTimezone(getTimezoneFromCookie(authContext));
+    /**
+     * The silent refresh of a browser: the request goes on with a new access token and the response carries the new
+     * cookies. It runs on a worker thread, because it reads the user.
+     */
+    private Uni<SecurityIdentity> refresh(String refreshToken, RoutingContext authContext, IdentityProviderManager identityProviderManager) {
+        if (authenticationService.isUnsatisfied()) return anonymous();
 
-                CookieSessionUtils.repeatCookie(authContext);
-                TokenAuthenticationRequest request = new TokenAuthenticationRequest(principal.getCredential());
-                return identityProviderManager.authenticate(request)
-                        .onFailure()
-                        .invoke(throwable -> log.error(throwable.getMessage(), throwable));
-            } catch (Exception e) {
-                log.error(e.getMessage(), e);
-            }
-        }
+        return Uni.createFrom()
+                .completionStage(() -> authContext.vertx()
+                        .executeBlocking(() -> authenticationService.get().createAccessToken(refreshToken), false)
+                        .toCompletionStage())
+                .onItemOrFailure().transformToUni((tokens, failure) -> {
+                    if (failure != null) {
+                        Throwable cause = failure instanceof CompletionException && failure.getCause() != null ? failure.getCause() : failure;
+                        if (cause instanceof AuthenticationService.BlockedSessionsUnavailableException) {
+                            log.debug("Refresh refused: " + cause.getMessage());
+                        } else if (cause instanceof NotAuthorizedException) {
+                            log.debug("Refresh refused: " + cause.getMessage());
+                            CookieSessionUtils.addCookies(authContext, CookieSessionUtils.removalCookies());
+                        } else {
+                            log.error("Could not refresh the login: " + cause.getMessage(), cause);
+                        }
+                        return anonymous();
+                    }
+                    try {
+                        UserPrincipal principal = (UserPrincipal) jwtParser.parse((String) tokens.get(AuthenticationService.keyAccessToken));
+                        CookieSessionUtils.addCookies(authContext, CookieSessionUtils.createSessionCookies(tokens));
+                        return identityOf(principal, authContext, identityProviderManager);
+                    } catch (Exception e) {
+                        log.error(e.getMessage(), e);
+                        return anonymous();
+                    }
+                });
+    }
 
+    private Uni<SecurityIdentity> identityOf(UserPrincipal principal, RoutingContext authContext, IdentityProviderManager identityProviderManager) {
+        principal.setTimezone(getTimezoneFromCookie(authContext));
+        TokenAuthenticationRequest request = new TokenAuthenticationRequest(principal.getCredential());
+        return identityProviderManager.authenticate(request)
+                .onFailure()
+                .invoke(throwable -> log.error(throwable.getMessage(), throwable));
+    }
+
+    private static Uni<SecurityIdentity> anonymous() {
         return Uni.createFrom().optional(Optional.empty());
+    }
+
+    private static boolean isExpired(Throwable throwable) {
+        for (Throwable cause = throwable; cause != null; cause = cause.getCause()) {
+            if (cause instanceof InvalidJwtException invalid) return invalid.hasExpired();
+        }
+        return false;
     }
 
     private String getTimezoneFromCookie(RoutingContext context) {
@@ -113,21 +199,5 @@ public class AuthenticationMechanism implements HttpAuthenticationMechanism {
     @Override
     public Set<Class<? extends AuthenticationRequest>> getCredentialTypes() {
         return Set.of(TokenAuthenticationRequest.class);
-    }
-
-    /**
-     * Looks up the token stored for the session cookie. If the cache cannot be reached the cookie is treated as
-     * absent, so the request falls back to the Authorization header instead of failing.
-     */
-    private Uni<String> getTokenFromCookie(RoutingContext context) {
-        Map<String, String> cookies = CookieSessionUtils.getCookieFromHeader(context);
-
-        if (cookies != null && cookies.containsKey(CookieSessionUtils.AUTH_IDENTIFIER)) {
-            String identifier1 = cookies.get(CookieSessionUtils.AUTH_IDENTIFIER);
-            return CookieSessionUtils.getSessionValueAsync(identifier1)
-                    .onFailure().invoke(e -> log.error("Could not read the cookie session from cache, ignoring the cookie: " + e.getMessage(), e))
-                    .onFailure().recoverWithNull();
-        }
-        return Uni.createFrom().nullItem();
     }
 }

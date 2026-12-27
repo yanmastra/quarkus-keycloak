@@ -77,6 +77,9 @@ public final class UserJWTCallerPrincipalFactory extends DefaultJWTCallerPrincip
             throw new HttpException(HttpResponseStatus.INTERNAL_SERVER_ERROR.code(), ex);
         }
 
+        if (Constant.TOKEN_USE_REFRESH.equals(claims.getClaimValue(Constant.CLAIM_TOKEN_USE))) {
+            throw new HttpException(HttpResponseStatus.UNAUTHORIZED.code(), "A refresh token cannot be used as an access token");
+        }
         try {
             return new UserPrincipal(claims, new JsonWebTokenCredential(token));
         } catch (Exception e) {

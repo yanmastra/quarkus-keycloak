@@ -1,6 +1,7 @@
 package io.yanmastra.authentication.it;
 
 import io.yanmastra.authentication.payload.UserTokenPayload;
+import io.yanmastra.authentication.security.UserPrincipal;
 import io.yanmastra.authentication.service.SecurityLifeCycleService;
 import jakarta.enterprise.context.ApplicationScoped;
 
@@ -13,8 +14,11 @@ public class MySecurityLifeCycle implements SecurityLifeCycleService {
 
     @Override
     public UserTokenPayload onCreateAccessTokenPayload(String userId) {
+        // a user that is not allowed to log in any more
+        if (userId.startsWith("removed-")) return null;
+
         AuthenticationResource.MyUserTokenPayload payload = new AuthenticationResource.MyUserTokenPayload();
-        payload.id = UUID.randomUUID().toString();
+        payload.id = userId;
         payload.username = "yanmastra";
         payload.email = "yanmastra61@gmail.com";
         payload.fullName = "Wayan Mastra";
@@ -29,6 +33,11 @@ public class MySecurityLifeCycle implements SecurityLifeCycleService {
                 "tenant_access", Set.of("mjl", "mrb", "mdn")
         );
         return payload;
+    }
+
+    @Override
+    public void onResolveAuthorities(UserPrincipal principal, Set<String> authorities) {
+        if (principal.getUserId().startsWith("hooked-")) authorities.add("resolved_by_hook");
     }
 
     @Override

@@ -95,13 +95,33 @@ class HotCacheTest {
     }
 
     @Test
-    void aLoadedNullDropsTheCopy() {
+    void aLoadedNullReplacesTheCopyWithAnAbsentMark() {
         hot.register("c");
         hot.put("c", "k", "v");
         advance(Duration.ofSeconds(61));
         hot.putLoaded("c", "k", null, hot.now());
-        assertEquals(0, hot.size("c"));
-        assertEquals(0, hot.bytes("c"));
+        assertNull(hot.getFresh("c", "k"));
+        assertTrue(hot.isFreshAbsent("c", "k"));
+        assertEquals(HotCache.sizeOf("k", null), hot.bytes("c"));
+    }
+
+    @Test
+    void anAbsentMarkIsCheckedAgainAfterTheCheckInterval() {
+        hot.register("c");
+        hot.putLoaded("c", "k", null, hot.now());
+        advance(Duration.ofSeconds(59));
+        assertTrue(hot.isFreshAbsent("c", "k"));
+        advance(Duration.ofSeconds(1));
+        assertFalse(hot.isFreshAbsent("c", "k"));
+    }
+
+    @Test
+    void aWriteReplacesAnAbsentMark() {
+        hot.register("c");
+        hot.putLoaded("c", "k", null, hot.now());
+        hot.put("c", "k", "v");
+        assertFalse(hot.isFreshAbsent("c", "k"));
+        assertEquals("v", hot.getFresh("c", "k"));
     }
 
     @Test

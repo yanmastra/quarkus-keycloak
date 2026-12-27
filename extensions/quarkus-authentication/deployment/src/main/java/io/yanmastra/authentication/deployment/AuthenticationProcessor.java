@@ -1,5 +1,6 @@
 package io.yanmastra.authentication.deployment;
 
+import io.quarkus.deployment.builditem.nativeimage.RuntimeInitializedClassBuildItem;
 import io.quarkus.arc.deployment.AdditionalBeanBuildItem;
 import io.quarkus.deployment.annotations.BuildProducer;
 import io.quarkus.deployment.annotations.BuildStep;
@@ -11,6 +12,7 @@ import io.smallrye.jwt.auth.principal.JWTCallerPrincipalFactory;
 import io.yanmastra.authentication.security.AuthenticationMechanism;
 import io.yanmastra.authentication.security.AuthenticationService;
 import io.yanmastra.authentication.security.BaseSecurityIdentityAugmentor;
+import io.yanmastra.authentication.security.SuspendedSessionAugmentor;
 import io.yanmastra.authentication.service.ThreadPoolExecutorService;
 import io.yanmastra.quarkusBase.logging.LoggingRequestFilter;
 import io.yanmastra.quarkusBase.provider.ErrorMapper;
@@ -68,6 +70,7 @@ class AuthenticationProcessor {
 
     @BuildStep
     public void provideSecurityIdentityAugmentor(CombinedIndexBuildItem combinedIndexBuildItem, BuildProducer<AdditionalBeanBuildItem> beans) {
+        beans.produce(AdditionalBeanBuildItem.unremovableOf(SuspendedSessionAugmentor.class));
         if (!isProvided(combinedIndexBuildItem, BaseSecurityIdentityAugmentor.class)) {
             beans.produce(AdditionalBeanBuildItem.unremovableOf(BaseSecurityIdentityAugmentor.class));
         }
@@ -78,6 +81,15 @@ class AuthenticationProcessor {
         if (!isProvided(combinedIndexBuildItem, RegisterCustomizeModule.class)) {
             beans.produce(AdditionalBeanBuildItem.unremovableOf(RegisterCustomizeModule.class));
         }
+    }
+
+    /**
+     * The file cache of quarkus-base creates its random generator on first use. In a native image that class must be
+     * initialized at run time, otherwise the build fails.
+     */
+    @BuildStep
+    public RuntimeInitializedClassBuildItem initializeCacheRandomAtRunTime() {
+        return new RuntimeInitializedClassBuildItem("io.yanmastra.quarkusBase.cache.FileKeyValueCacheStore$RandomHolder");
     }
 
     @BuildStep

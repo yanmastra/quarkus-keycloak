@@ -1,5 +1,7 @@
 package io.yanmastra.authentication.security;
 
+import jakarta.ws.rs.NotAuthorizedException;
+import io.quarkus.arc.ManagedContext;
 import io.quarkus.arc.Arc;
 import io.quarkus.arc.InstanceHandle;
 import io.smallrye.jwt.build.Jwt;
@@ -10,8 +12,6 @@ import io.smallrye.mutiny.infrastructure.Infrastructure;
 import io.vertx.ext.web.RoutingContext;
 import io.yanmastra.authentication.payload.UserTokenPayload;
 import io.yanmastra.authentication.service.SecurityLifeCycleService;
-import io.yanmastra.authentication.utils.CookieSessionUtils;
-import io.yanmastra.quarkusBase.utils.KeyValueCacheUtils;
 import jakarta.inject.Inject;
 import jakarta.inject.Singleton;
 import jakarta.ws.rs.BadRequestException;
@@ -22,7 +22,6 @@ import org.eclipse.microprofile.jwt.Claims;
 import org.jboss.logging.Logger;
 import org.jose4j.jwt.JwtClaims;
 import org.jose4j.jwt.MalformedClaimException;
-import org.jose4j.jwt.consumer.InvalidJwtException;
 import org.jose4j.jwt.consumer.JwtConsumer;
 import org.jose4j.jwt.consumer.JwtConsumerBuilder;
 
@@ -44,8 +43,12 @@ public class AuthenticationService {
 
     @ConfigProperty(name = PROP_SMALLRYE_JWT_ISSUER, defaultValue = "-")
     String issuer;
-    @ConfigProperty(name = PROP_MP_JWT_VERIFY_CLOCK_SKEW, defaultValue = "0")
-    int expiration;
+    @ConfigProperty(name = PROP_ACCESS_TOKEN_LIFETIME, defaultValue = "5m")
+    Duration accessTokenLifetime;
+    @ConfigProperty(name = PROP_REFRESH_TOKEN_LIFETIME, defaultValue = "3h")
+    Duration refreshTokenLifetime;
+    @ConfigProperty(name = PROP_REFRESH_TOKEN_MAX_LIFETIME, defaultValue = "7d")
+    Duration refreshTokenMaxLifetime;
     @ConfigProperty(name = PROP_SECURITY_TOKEN_ENCRYPTION_SECRET, defaultValue = "-")
     String tokenEncryptionSecret;
     @ConfigProperty(name = PROP_MP_PUBLIC_KEY_LOCATION, defaultValue = "-")
@@ -54,8 +57,6 @@ public class AuthenticationService {
     String allowedJwtIssuer;
     @ConfigProperty(name = PROP_SECURITY_IS_ENCRYPT_ACCESS_TOKEN, defaultValue = "false")
     String securityIsEncryptAccessToken;
-    @ConfigProperty(name = PROP_COOKIE_TOKEN_ENABLED, defaultValue = "false")
-    Boolean cookieTokenEnabled;
 
     @Inject
     Logger log;
@@ -67,8 +68,7 @@ public class AuthenticationService {
     public static final String keyRefreshToken = "refresh_token";
     public static final String keyData = "data";
     public static final String keyExpiredAt = "expired_at";
-    public static final String keySessionStorage = "session_storage";
-    public static final String keyCookieToken = "cookie_token";
+    public static final String keyRefreshExpiredAt = "refresh_expired_at";
 
     private JwtConsumer jwtConsumer = null;
     private JwtConsumer getJwtConsumer() {
@@ -84,6 +84,7 @@ public class AuthenticationService {
 
                 JwtConsumerBuilder jcb = new JwtConsumerBuilder()
                         .setRequireExpirationTime()
+                        .setEnableRequireEncryption()
                         .setVerificationKey(publicKey)
                         .setDecryptionKey(secretKey);
 
@@ -97,187 +98,199 @@ public class AuthenticationService {
     }
 
 
+    // --- login ---
+
+    /**
+     * Starts a new login session: a short lived access token and a refresh token for it. Nothing is stored on the
+     * server.
+     */
     public Map<String, Object> createAccessToken(UserTokenPayload userTokenPayload) {
-        return createAccessToken(userTokenPayload, null, null, null, null);
+        return createAccessToken(userTokenPayload, null, null);
     }
 
+    /**
+     * Like {@link #createAccessToken(UserTokenPayload)}, with a chosen issuer and session id; either may be
+     * {@code null}. A session id must be new for every login, otherwise an earlier logout of it still applies.
+     */
+    public Map<String, Object> createAccessToken(UserTokenPayload userTokenPayload, String issuer, String sessionId) {
+        return issueTokens(userTokenPayload,
+                StringUtils.isBlank(issuer) ? getIssuer() : issuer,
+                StringUtils.isBlank(sessionId) ? UUID.randomUUID().toString() : sessionId,
+                Instant.now().getEpochSecond());
+    }
+
+    /** Signing does not block, so the tokens are made right away. Call it from the request thread. */
+    public Uni<Map<String, Object>> createAccessTokenAsync(UserTokenPayload userTokenPayload) {
+        try {
+            return Uni.createFrom().item(createAccessToken(userTokenPayload));
+        } catch (RuntimeException e) {
+            return Uni.createFrom().failure(e);
+        }
+    }
+
+    // --- refresh ---
+
+    /**
+     * The standard refresh with rotation: a new access token and a new refresh token for the same login session, with
+     * the payload {@code SecurityLifeCycleService.onCreateAccessTokenPayload} gives now. The old refresh token stays
+     * usable until it expires, so requests refreshing at the same moment all succeed.
+     * <p>
+     * Blocking: the hook usually reads a database.
+     *
+     * @throws NotAuthorizedException when the token is not a valid refresh token, the login is older than the maximum
+     *                                lifetime, the session was logged out or blocked, or the hook returns
+     *                                {@code null} for the user
+     */
     public Map<String, Object> createAccessToken(String refreshToken) {
-        return createAccessToken(refreshToken, null);
+        return createAccessToken(refreshToken, (UserTokenPayload) null);
     }
 
+    /** Like {@link #createAccessToken(String)}, but with a payload the caller already has. */
     public Map<String, Object> createAccessToken(String refreshToken, UserTokenPayload payload) {
         if (StringUtils.isBlank(refreshToken)) throw new BadRequestException("Missing refresh token!");
 
-        String sessionId = null;
-        String userId = null;
-        String issuer = null;
+        String userId;
+        String sessionId;
+        String tokenIssuer;
+        long authTime;
         try {
             JwtClaims claims = getRefreshTokenClaims(refreshToken);
-            sessionId = claims.getSubject();
-            userId = getUserId(sessionId);
-            issuer = claims.getIssuer();
-        } catch (Exception e) {
-            throw new RuntimeException(e.getMessage(), e);
+            userId = claims.getSubject();
+            sessionId = claims.getStringClaimValue(CLAIM_SESSION_ID);
+            tokenIssuer = claims.getIssuer();
+            Number loggedInAt = claims.getClaimValue(CLAIM_AUTH_TIME, Number.class);
+            if (!TOKEN_USE_REFRESH.equals(claims.getStringClaimValue(CLAIM_TOKEN_USE))
+                    || StringUtils.isAnyBlank(userId, sessionId) || loggedInAt == null) {
+                throw unauthorized("Invalid refresh token");
+            }
+            authTime = loggedInAt.longValue();
+        } catch (BadRequestException | MalformedClaimException e) {
+            throw unauthorized("Invalid refresh token");
         }
 
-        if (payload != null) {
-            return createAccessToken(
-                    payload,
-                    expiration == 0 ?
-                            Instant.now().plus(Duration.ofMinutes(30)) :
-                            Instant.now().plus(Duration.ofSeconds(expiration)),
-                    issuer, sessionId, refreshToken
-            );
+        if (!Instant.now().isBefore(Instant.ofEpochSecond(authTime).plus(refreshTokenMaxLifetime))) {
+            throw unauthorized("The login has reached its maximum lifetime");
+        }
+        boolean blocked;
+        try {
+            blocked = SuspendedSessions.isBlocked(userId, sessionId, authTime);
+        } catch (RuntimeException e) {
+            // refused like a request, but the login itself may still be good
+            log.error("Could not read the blocked sessions from the cache, refusing the refresh: " + e.getMessage(), e);
+            throw new BlockedSessionsUnavailableException();
+        }
+        if (blocked) {
+            throw unauthorized("The session has been logged out");
         }
 
-        try (InstanceHandle<SecurityLifeCycleService> reAuthenticateServiceInstanceHandle = Arc.container().instance(SecurityLifeCycleService.class)) {
-            if (!reAuthenticateServiceInstanceHandle.isAvailable()) throw new IllegalArgumentException("Please implement User Service");
-            SecurityLifeCycleService securityLifeCycleService = reAuthenticateServiceInstanceHandle.get();
-            payload = securityLifeCycleService.onCreateAccessTokenPayload(userId);
-            return createAccessToken(
-                    payload,
-                    expiration == 0 ?
-                            Instant.now().plus(Duration.ofMinutes(30)) :
-                            Instant.now().plus(Duration.ofSeconds(expiration)),
-                    issuer, sessionId, refreshToken
-            );
-        } catch (IllegalArgumentException e) {
-            throw new RuntimeException(e.getMessage(), e);
-        } catch (Exception e) {
-            throw new BadRequestException(e.getMessage(), e);
+        if (payload == null) payload = payloadOf(userId);
+        if (payload == null) throw unauthorized("The user may not log in any more");
+        if (!userId.equals(payload.getId())) {
+            throw new IllegalStateException("The payload of a refresh must belong to the user of the refresh token");
         }
+        return issueTokens(payload, StringUtils.isBlank(tokenIssuer) ? getIssuer() : tokenIssuer, sessionId, authTime);
     }
 
     public Uni<Map<String, Object>> createAccessTokenAsync(String refreshToken) {
         return createAccessTokenAsync(refreshToken, null);
     }
 
-    /**
-     * Non-blocking variant of {@link #createAccessToken(String, UserTokenPayload)}. When no payload is given,
-     * {@code SecurityLifeCycleService.onCreateAccessTokenPayload} is invoked on a worker thread because it is user
-     * code that may block (for example a database lookup).
-     */
+    /** Non-blocking variant of {@link #createAccessToken(String, UserTokenPayload)}; runs on a worker thread. */
     public Uni<Map<String, Object>> createAccessTokenAsync(String refreshToken, UserTokenPayload payload) {
-        if (StringUtils.isBlank(refreshToken)) return Uni.createFrom().failure(new BadRequestException("Missing refresh token!"));
+        return Uni.createFrom().item(() -> createAccessToken(refreshToken, payload))
+                .runSubscriptionOn(Infrastructure.getDefaultWorkerPool());
+    }
 
-        String sessionId;
-        String tokenIssuer;
-        try {
-            JwtClaims claims = getRefreshTokenClaims(refreshToken);
-            sessionId = claims.getSubject();
-            // resolved here, on the request thread, because it may read the current request
-            tokenIssuer = StringUtils.isBlank(claims.getIssuer()) ? getIssuer() : claims.getIssuer();
-        } catch (Exception e) {
-            return Uni.createFrom().failure(new RuntimeException(e.getMessage(), e));
+    private UserTokenPayload payloadOf(String userId) {
+        ManagedContext requestContext = Arc.container().requestContext();
+        boolean activate = !requestContext.isActive();
+        if (activate) requestContext.activate();
+        try (InstanceHandle<SecurityLifeCycleService> handle = Arc.container().instance(SecurityLifeCycleService.class)) {
+            if (!handle.isAvailable()) throw new IllegalStateException("Please implement SecurityLifeCycleService");
+            return handle.get().onCreateAccessTokenPayload(userId);
+        } finally {
+            if (activate) requestContext.terminate();
         }
-
-        if (payload != null) {
-            return createAccessTokenAsync(payload, defaultExpiration(), tokenIssuer, sessionId, refreshToken);
-        }
-
-        return getUserIdAsync(sessionId)
-                .emitOn(Infrastructure.getDefaultWorkerPool())
-                .chain(userId -> {
-                    try (InstanceHandle<SecurityLifeCycleService> handle = Arc.container().instance(SecurityLifeCycleService.class)) {
-                        if (!handle.isAvailable()) throw new IllegalArgumentException("Please implement User Service");
-                        UserTokenPayload createdPayload = handle.get().onCreateAccessTokenPayload(userId);
-                        return createAccessTokenAsync(createdPayload, defaultExpiration(), tokenIssuer, sessionId, refreshToken);
-                    } catch (IllegalArgumentException e) {
-                        return Uni.<Map<String, Object>>createFrom().failure(new RuntimeException(e.getMessage(), e));
-                    } catch (Exception e) {
-                        return Uni.<Map<String, Object>>createFrom().failure(new BadRequestException(e.getMessage(), e));
-                    }
-                });
     }
 
-    private Instant defaultExpiration() {
-        return expiration == 0 ?
-                Instant.now().plus(Duration.ofMinutes(30)) :
-                Instant.now().plus(Duration.ofSeconds(expiration));
+    // --- logout and blocking ---
+
+    /** Stops the access and refresh tokens of one login session. */
+    public void logout(String userId, String sessionId) {
+        SuspendedSessions.block(userId, sessionId, keepBlockedFor());
     }
 
-    public Map<String, Object> createAccessToken(UserTokenPayload userTokenPayload, Instant expiredAt, String issuer, String sessionId, String existingRefreshToken) {
-        IssuedTokens issued = issueTokens(userTokenPayload, expiredAt, issuer, sessionId, existingRefreshToken);
-        KeyValueCacheUtils.saveCache(keySessionStorage, issued.sessionId(), userTokenPayload.getId());
-        if (issued.cookieTokenKey() != null) {
-            CookieSessionUtils.putSessionToCache(issued.cookieTokenKey(), issued.cookieToken());
-        }
-        return issued.response();
+    public Uni<Void> logoutAsync(String userId, String sessionId) {
+        return SuspendedSessions.blockAsync(userId, sessionId, keepBlockedFor());
     }
 
-    /**
-     * Non-blocking variant of {@link #createAccessToken(UserTokenPayload)}: signing the tokens is done right away,
-     * only the cache writes are asynchronous. Call it from the request thread, since resolving the issuer may need
-     * the current request.
-     */
-    public Uni<Map<String, Object>> createAccessTokenAsync(UserTokenPayload userTokenPayload) {
-        return createAccessTokenAsync(userTokenPayload, null, null, null, null);
+    /** Stops every login session the user has now; a login made afterwards works. */
+    public void logoutAll(String userId) {
+        SuspendedSessions.block(userId, SuspendedSessions.ALL, keepBlockedFor());
     }
 
-    private Uni<Map<String, Object>> createAccessTokenAsync(UserTokenPayload userTokenPayload, Instant expiredAt, String issuer, String sessionId, String existingRefreshToken) {
-        IssuedTokens issued;
-        try {
-            issued = issueTokens(userTokenPayload, expiredAt, issuer, sessionId, existingRefreshToken);
-        } catch (RuntimeException e) {
-            return Uni.createFrom().failure(e);
-        }
-
-        Uni<Void> saveSession = KeyValueCacheUtils.saveCacheAsync(keySessionStorage, issued.sessionId(), userTokenPayload.getId());
-        Uni<Void> saveCookie = issued.cookieTokenKey() == null ?
-                Uni.createFrom().voidItem() :
-                CookieSessionUtils.putSessionToCacheAsync(issued.cookieTokenKey(), issued.cookieToken());
-
-        return Uni.combine().all().unis(saveSession, saveCookie).discardItems()
-                .replaceWith(issued.response());
+    public Uni<Void> logoutAllAsync(String userId) {
+        return SuspendedSessions.blockAsync(userId, SuspendedSessions.ALL, keepBlockedFor());
     }
 
-    private record IssuedTokens(Map<String, Object> response, String sessionId, String cookieTokenKey, String cookieToken) {
+    /** The longest a token issued before now can still be used. */
+    private Duration keepBlockedFor() {
+        return refreshTokenLifetime.compareTo(accessTokenLifetime) >= 0 ? refreshTokenLifetime : accessTokenLifetime;
     }
 
-    private IssuedTokens issueTokens(UserTokenPayload userTokenPayload, Instant expiredAt, String issuer, String sessionId, String existingRefreshToken) {
+    // --- tokens ---
+
+    private Map<String, Object> issueTokens(UserTokenPayload userTokenPayload, String issuer, String sessionId, long authTime) {
         if (StringUtils.isBlank(tokenEncryptionSecret) || "-".equals(tokenEncryptionSecret)) throw new BadRequestException("Please set property \"" + PROP_SECURITY_TOKEN_ENCRYPTION_SECRET + "\".");
-        if (StringUtils.isBlank(sessionId)) sessionId = UUID.randomUUID().toString();
 
-        if (expiredAt == null) expiredAt = expiration == 0 ?
-                Instant.now().plus(Duration.ofMinutes(30)) :
-                Instant.now().plus(Duration.ofSeconds(expiration));
+        Instant now = Instant.now();
+        Instant loginEndsAt = Instant.ofEpochSecond(authTime).plus(refreshTokenMaxLifetime);
+        Instant accessExpiredAt = earliest(now.plus(accessTokenLifetime), loginEndsAt);
+        Instant refreshExpiredAt = earliest(now.plus(refreshTokenLifetime), loginEndsAt);
 
-        if (StringUtils.isBlank(issuer)) issuer = getIssuer();
-        String accessToken;
-        String cookieTokenKey = null, cookieToken = null;
-        if (Boolean.parseBoolean(securityIsEncryptAccessToken)) {
-            accessToken = createClaimsForAccess(userTokenPayload, expiredAt, issuer).jws().keyId(sessionId).innerSign().encryptWithSecret(tokenEncryptionSecret);
+        JwtClaimsBuilder accessClaims = createClaimsForAccess(userTokenPayload, accessExpiredAt, issuer)
+                .claim(CLAIM_SESSION_ID, sessionId)
+                .claim(CLAIM_AUTH_TIME, authTime);
+        String accessToken = Boolean.parseBoolean(securityIsEncryptAccessToken) ?
+                accessClaims.jws().keyId(sessionId).innerSign().encryptWithSecret(tokenEncryptionSecret) :
+                accessClaims.jws().keyId(sessionId).sign();
 
-            if (cookieTokenEnabled) {
-                cookieTokenKey = UUID.randomUUID().toString();
-                cookieToken = createClaimsForAccess(userTokenPayload, Instant.now().plus(Duration.ofDays(7)), issuer)
-                        .jws().keyId(sessionId).innerSign().encryptWithSecret(tokenEncryptionSecret);
-            }
-        } else {
-            accessToken = createClaimsForAccess(userTokenPayload, expiredAt, issuer).jws().keyId(sessionId).sign();
-
-            if (cookieTokenEnabled) {
-                cookieTokenKey = UUID.randomUUID().toString();
-                cookieToken = createClaimsForAccess(userTokenPayload, Instant.now().plus(Duration.ofDays(7)), issuer)
-                        .jws().keyId(sessionId).sign();
-            }
-        }
-
-        String refreshToken = StringUtils.isBlank(existingRefreshToken) ? createClaimsForRefresh(sessionId, Instant.now().plus(Duration.ofDays(7)), issuer)
+        String refreshToken = Jwt.claims().subject(userTokenPayload.getId())
+                .issuer(issuer)
+                .claim(CLAIM_SESSION_ID, sessionId)
+                .claim(CLAIM_AUTH_TIME, authTime)
+                .claim(CLAIM_TOKEN_USE, TOKEN_USE_REFRESH)
+                .expiresAt(refreshExpiredAt)
                 .jws()
-                .innerSign().encryptWithSecret(tokenEncryptionSecret) : existingRefreshToken;
+                .innerSign().encryptWithSecret(tokenEncryptionSecret);
 
-        Map<String, Object> response =  new HashMap<>(Map.of(
-                AuthenticationService.keyAccessToken, accessToken,
-                AuthenticationService.keyRefreshToken, refreshToken,
-                keyData, userTokenPayload
+        return new HashMap<>(Map.of(
+                keyAccessToken, accessToken,
+                keyRefreshToken, refreshToken,
+                keyData, userTokenPayload,
+                keyExpiredAt, accessExpiredAt.atZone(ZoneId.of("UTC")),
+                keyRefreshExpiredAt, refreshExpiredAt.atZone(ZoneId.of("UTC"))
         ));
+    }
 
-        if (cookieTokenEnabled) {
-            response.put(keyCookieToken, cookieTokenKey);
+    /** A refresh refused only because the blocked sessions cannot be read; the login cookies are kept. */
+    static final class BlockedSessionsUnavailableException extends NotAuthorizedException {
+        BlockedSessionsUnavailableException() {
+            super("The session cannot be checked at the moment", unauthorizedResponse());
         }
-        response.put(AuthenticationService.keyExpiredAt, expiredAt.atZone(ZoneId.of("UTC")));
-        return new IssuedTokens(response, sessionId, cookieTokenKey, cookieToken);
+    }
+
+    private static Instant earliest(Instant a, Instant b) {
+        return a.isBefore(b) ? a : b;
+    }
+
+    private static NotAuthorizedException unauthorized(String message) {
+        return new NotAuthorizedException(message, unauthorizedResponse());
+    }
+
+    /** With a body: the error mapper of quarkus-base fails on a client error without one. */
+    private static Response unauthorizedResponse() {
+        return Response.status(Response.Status.UNAUTHORIZED).entity(Map.of()).build();
     }
 
     private JwtClaimsBuilder createClaimsForAccess(UserTokenPayload userTokenPayload, Instant expiredAt, String issuer) {
@@ -306,12 +319,6 @@ public class AuthenticationService {
         return jwtClaimsBuilder;
     }
 
-    private JwtClaimsBuilder createClaimsForRefresh(String sessionId, Instant expiredAt, String issuer) {
-        return Jwt.claims().subject(sessionId)
-                .issuer(issuer)
-                .expiresAt(expiredAt);
-    }
-
     public Response createAccessTokenResponse(UserTokenPayload userTokenPayload) {
         return Response.ok(createAccessToken(userTokenPayload)).build();
     }
@@ -320,63 +327,12 @@ public class AuthenticationService {
         return Response.ok(createAccessToken(refreshToken)).build();
     }
 
-    @Deprecated
-    public Response createAccessTokenResponse(UserTokenPayload userTokenPayload, String sessionId) {
-        return Response.ok(createAccessToken(userTokenPayload, null, null, null, null)).build();
-    }
-
-    @Deprecated
-    public Response createAccessTokenResponse(UserTokenPayload userTokenPayload, String sessionId, String existingRefreshToken) {
-        return Response.ok(createAccessToken(userTokenPayload, null, null, sessionId, existingRefreshToken)).build();
-    }
-
     private String getIssuer() {
         if (StringUtils.isBlank(issuer) || "-".equals(issuer)) {
             URI uri = URI.create(routingContext.request().absoluteURI());
             return uri.getScheme() + "://" + uri.getAuthority();
         }
         return issuer;
-    }
-
-    public boolean checkSession(String sessionId, String userId) {
-        if (StringUtils.isBlank(userId)) throw new BadRequestException("Invalid user id");
-        String savedSessionById = KeyValueCacheUtils.findCache(keySessionStorage, sessionId);
-        return userId.equals(savedSessionById);
-    }
-
-    public Uni<Boolean> checkSessionAsync(String sessionId, String userId) {
-        if (StringUtils.isBlank(userId)) return Uni.createFrom().failure(new BadRequestException("Invalid user id"));
-        return KeyValueCacheUtils.findCacheAsync(keySessionStorage, sessionId)
-                .map(userId::equals);
-    }
-
-    public void removeSession(String sessionId) {
-        KeyValueCacheUtils.removeCache(keySessionStorage, sessionId);
-    }
-
-    public Uni<Void> removeSessionAsync(String sessionId) {
-        return KeyValueCacheUtils.removeCacheAsync(keySessionStorage, sessionId);
-    }
-
-    @Deprecated(forRemoval = true)
-    public String getSessionFromRefreshToken(String refreshToken) {
-        if (StringUtils.isBlank(tokenEncryptionSecret)) throw new BadRequestException("Please set property \"" + PROP_SECURITY_TOKEN_ENCRYPTION_SECRET + "\".");
-        if (StringUtils.isBlank(refreshToken)) throw new BadRequestException("Invalid refresh token");
-
-        String sessionId = null;
-        try {
-            JwtClaims claims = getJwtConsumer().processToClaims(refreshToken);
-            sessionId = claims.getSubject();
-        } catch (InvalidJwtException e) {
-            throw new BadRequestException(e.getMessage(), e);
-        } catch (MalformedClaimException e) {
-            throw new RuntimeException(e);
-        }
-
-        if (StringUtils.isBlank(sessionId)) {
-            throw new BadRequestException("Invalid refresh token");
-        }
-        return sessionId;
     }
 
     public JwtClaims getRefreshTokenClaims(String refreshToken) {
@@ -390,14 +346,6 @@ public class AuthenticationService {
         }
     }
 
-    public String getUserId(String sessionId) {
-        return KeyValueCacheUtils.findCache(keySessionStorage, sessionId);
-    }
-
-    public Uni<String> getUserIdAsync(String sessionId) {
-        return KeyValueCacheUtils.findCacheAsync(keySessionStorage, sessionId);
-    }
-
     public static JwtConsumerBuilder getJwtConsumerBuilder(JwtConsumerBuilder jcb, String allowedJwtIssuer) {
         if (StringUtils.isNotBlank(allowedJwtIssuer) && !"*".equals(allowedJwtIssuer)) {
             String[] issuers = allowedJwtIssuer.split(",");
@@ -408,13 +356,5 @@ public class AuthenticationService {
             }
         }
         return jcb;
-    }
-
-    public void logout(String sessionId) {
-        KeyValueCacheUtils.removeCache(keySessionStorage, sessionId);
-    }
-
-    public Uni<Void> logoutAsync(String sessionId) {
-        return KeyValueCacheUtils.removeCacheAsync(keySessionStorage, sessionId);
     }
 }

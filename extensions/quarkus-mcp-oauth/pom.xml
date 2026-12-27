@@ -3,7 +3,7 @@
   <modelVersion>4.0.0</modelVersion>
   <groupId>io.yanmastra</groupId>
   <artifactId>quarkus-mcp-oauth-parent</artifactId>
-  <version>0.1.0</version>
+  <version>0.1.1</version>
   <packaging>pom</packaging>
   <name>quarkus-mcp-oauth - Parent</name>
   <modules>
@@ -23,7 +23,7 @@
     <project.reporting.outputEncoding>UTF-8</project.reporting.outputEncoding>
     <quarkus.version>3.33.3.1</quarkus.version>
     <quarkus-mcp-server.version>2.0.4</quarkus-mcp-server.version>
-    <quarkus-authentication.version>4.3.1</quarkus-authentication.version>
+    <quarkus-authentication.version>4.4.0</quarkus-authentication.version>
     <surefire-plugin.version>3.5.3</surefire-plugin.version>
   </properties>
   <dependencyManagement>

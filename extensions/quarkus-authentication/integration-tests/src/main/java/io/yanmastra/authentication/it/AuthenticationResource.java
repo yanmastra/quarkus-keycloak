@@ -24,6 +24,9 @@ import io.yanmastra.authentication.payload.UserTokenPayload;
 import io.yanmastra.authentication.security.AuthenticationService;
 import io.yanmastra.authentication.service.SecurityLifeCycleService;
 import io.yanmastra.authentication.utils.CookieSessionUtils;
+import io.yanmastra.authentication.security.UserPrincipal;
+import org.jose4j.jwt.JwtClaims;
+import org.jose4j.jwt.MalformedClaimException;
 import jakarta.annotation.security.RolesAllowed;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.GET;
@@ -34,7 +37,6 @@ import jakarta.ws.rs.QueryParam;
 import jakarta.ws.rs.container.ContainerRequestContext;
 import jakarta.ws.rs.core.Context;
 import jakarta.ws.rs.core.MediaType;
-import jakarta.ws.rs.core.NewCookie;
 import jakarta.ws.rs.core.Response;
 import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
@@ -103,16 +105,25 @@ public class AuthenticationResource {
 
     @GET
     @Produces(MediaType.APPLICATION_JSON)
-    public Response getToken() {
-
-        String sessionId = UUID.randomUUID().toString();
-        payload = (MyUserTokenPayload) securityLifeCycleService.onCreateAccessTokenPayload(sessionId);
-
+    public Response getToken(@QueryParam("user") String userId) {
+        payload = payloadFor(userId);
         Map<String, Object> newAccess = authenticationService.createAccessToken(payload);
-        NewCookie cookie = CookieSessionUtils.createSessionCookie(newAccess);
-        return Response.ok(newAccess)
-                .cookie(cookie)
-                .build();
+        return CookieSessionUtils.createSessionCookie(newAccess, Response.ok(newAccess)).build();
+    }
+
+    /** Logs in a user without asking the hook, to get tokens of a user that was removed afterwards. */
+    @GET
+    @Path("login-without-hook")
+    @Produces(MediaType.APPLICATION_JSON)
+    public Response loginWithoutHook(@QueryParam("user") String userId) {
+        MyUserTokenPayload removed = payloadFor(null);
+        removed.id = userId;
+        return Response.ok(authenticationService.createAccessToken(removed)).build();
+    }
+
+    private MyUserTokenPayload payloadFor(String userId) {
+        return (MyUserTokenPayload) securityLifeCycleService.onCreateAccessTokenPayload(
+                userId == null ? UUID.randomUUID().toString() : userId);
     }
 
     @POST
@@ -122,15 +133,29 @@ public class AuthenticationResource {
         return authenticationService.createAccessTokenResponse(payload.refreshToken);
     }
 
+    @POST
+    @Path("logout")
+    public Response logout() {
+        UserPrincipal principal = (UserPrincipal) securityIdentity.getPrincipal();
+        authenticationService.logout(principal.getUserId(), principal.getSessionState());
+        return CookieSessionUtils.removeSessionCookies(Response.noContent()).build();
+    }
+
+    @POST
+    @Path("logout-all")
+    public Response logoutAll(@QueryParam("userId") String userId) {
+        authenticationService.logoutAll(userId);
+        return Response.noContent().build();
+    }
+
     // --- reactive endpoints: these run on the event loop, so they must use the async service methods ---
 
     @GET
     @Path("async")
     @Produces(MediaType.APPLICATION_JSON)
     public Uni<Response> getTokenAsync() {
-        MyUserTokenPayload tokenPayload = (MyUserTokenPayload) securityLifeCycleService.onCreateAccessTokenPayload(UUID.randomUUID().toString());
-        return authenticationService.createAccessTokenAsync(tokenPayload)
-                .map(tokens -> Response.ok(tokens).cookie(CookieSessionUtils.createSessionCookie(tokens)).build());
+        return authenticationService.createAccessTokenAsync(payloadFor(null))
+                .map(tokens -> CookieSessionUtils.createSessionCookie(tokens, Response.ok(tokens)).build());
     }
 
     @POST
@@ -142,34 +167,26 @@ public class AuthenticationResource {
     }
 
     @POST
-    @Path("async/session")
-    @Produces(MediaType.TEXT_PLAIN)
-    public Uni<Response> sessionUserAsync(RefreshTokenPayload payload) {
-        return authenticationService.getUserIdAsync(sessionIdOf(payload))
-                .map(userId -> userId == null ? Response.noContent().build() : Response.ok(userId).build());
-    }
-
-    @POST
-    @Path("async/session/check")
-    @Produces(MediaType.TEXT_PLAIN)
-    public Uni<Response> checkSessionAsync(RefreshTokenPayload payload, @QueryParam("userId") String userId) {
-        return authenticationService.checkSessionAsync(sessionIdOf(payload), userId)
-                .map(matches -> Response.ok(String.valueOf(matches)).build());
-    }
-
-    @POST
     @Path("async/logout")
-    public Uni<Response> logoutAsync(RefreshTokenPayload payload) {
-        return authenticationService.logoutAsync(sessionIdOf(payload))
+    public Uni<Response> logoutAsync(RefreshTokenPayload payload) throws MalformedClaimException {
+        JwtClaims claims = authenticationService.getRefreshTokenClaims(payload.refreshToken);
+        return authenticationService.logoutAsync(claims.getSubject(), claims.getStringClaimValue("sid"))
                 .map(ignored -> Response.noContent().build());
     }
 
-    private String sessionIdOf(RefreshTokenPayload payload) {
-        try {
-            return authenticationService.getRefreshTokenClaims(payload.refreshToken).getSubject();
-        } catch (org.jose4j.jwt.MalformedClaimException e) {
-            throw new IllegalArgumentException(e.getMessage(), e);
-        }
+    /** A response with a cookie of the application, which must not replace the login cookies. */
+    @GET
+    @Path("own-cookie")
+    @RolesAllowed({"VIEW_ALL"})
+    public Response ownCookie() {
+        return Response.ok("ok").cookie(new jakarta.ws.rs.core.NewCookie.Builder("own").value("1").path("/").build()).build();
+    }
+
+    @GET
+    @Path("resolved")
+    @RolesAllowed({"resolved_by_hook"})
+    public Response resolved() {
+        return Response.ok("ok").build();
     }
 
     @RolesAllowed({"VIEW_ALL"})

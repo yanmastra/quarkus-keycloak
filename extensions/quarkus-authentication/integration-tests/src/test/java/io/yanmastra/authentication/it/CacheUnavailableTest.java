@@ -11,15 +11,15 @@ import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.BeforeEach;
 import org.junit.jupiter.api.Test;
 
-import java.net.HttpCookie;
 import java.util.Map;
 import java.util.Set;
 
 import static io.restassured.RestAssured.given;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /**
- * Failure policy: when the cache cannot be reached (e.g. Redis is down), the session cookie is treated as absent.
- * The request then falls back to the Authorization header and is rejected only if that is missing too.
+ * Failure policy: when the cache cannot be reached (e.g. Redis is down), logged out sessions cannot be told apart
+ * from good ones, so every request and refresh is refused.
  */
 @QuarkusTest
 class CacheUnavailableTest {
@@ -45,6 +45,7 @@ class CacheUnavailableTest {
 
     private final UnreachableStore unreachable = new UnreachableStore();
     private String accessToken;
+    private String refreshToken;
     private String cookie;
 
     @BeforeEach
@@ -53,8 +54,8 @@ class CacheUnavailableTest {
                 .when().get("/authentication")
                 .then().statusCode(200).extract().response();
         accessToken = response.jsonPath().getString("access_token");
-        HttpCookie httpCookie = HttpCookie.parse(response.header(HttpHeaders.SET_COOKIE)).get(0);
-        cookie = httpCookie.getName() + "=" + httpCookie.getValue();
+        refreshToken = response.jsonPath().getString("refresh_token");
+        cookie = TokenRefreshTest.pair(TokenRefreshTest.cookies(response), "auth-identifier");
     }
 
     @AfterEach
@@ -63,21 +64,33 @@ class CacheUnavailableTest {
     }
 
     @Test
-    void fallsBackToTheAuthorizationHeaderWhenTheCacheIsDown() {
+    void refusesEveryRequestWhileTheBlockedSessionsCannotBeRead() {
         KeyValueCacheUtils.registerStore(unreachable);
 
-        given().header(HttpHeaders.COOKIE, cookie)
-                .header(HttpHeaders.AUTHORIZATION, "Bearer " + accessToken)
+        given().header(HttpHeaders.AUTHORIZATION, "Bearer " + accessToken)
                 .when().get("/authentication/user")
-                .then().statusCode(200);
+                .then().statusCode(401);
+        Response byCookie = given().header(HttpHeaders.COOKIE, cookie)
+                .when().get("/authentication/user")
+                .then().statusCode(401).extract().response();
+        assertTrue(byCookie.headers().getValues(HttpHeaders.SET_COOKIE).isEmpty(), "the login cookies are kept");
     }
 
     @Test
-    void rejectsACookieOnlyRequestWhenTheCacheIsDown() {
+    void refusesARefreshWhileTheBlockedSessionsCannotBeRead() {
         KeyValueCacheUtils.registerStore(unreachable);
 
-        given().header(HttpHeaders.COOKIE, cookie)
-                .when().get("/authentication/user")
+        given().contentType(ContentType.JSON).body(Map.of("refresh_token", refreshToken))
+                .when().post("/authentication/refresh")
                 .then().statusCode(401);
+    }
+
+    @Test
+    void theSameLoginWorksOnceTheCacheIsBack() {
+        KeyValueCacheUtils.registerStore(unreachable);
+        given().header(HttpHeaders.COOKIE, cookie).when().get("/authentication/user").then().statusCode(401);
+
+        KeyValueCacheUtils.unregisterStore(unreachable);
+        given().header(HttpHeaders.COOKIE, cookie).when().get("/authentication/user").then().statusCode(200);
     }
 }
