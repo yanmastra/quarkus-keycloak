@@ -4,7 +4,6 @@ import io.quarkus.redis.datasource.RedisDataSource;
 import io.quarkus.test.junit.QuarkusTest;
 import io.restassured.http.ContentType;
 import io.restassured.response.Response;
-import io.yanmastra.quarkusBase.utils.KeyValueCacheUtils;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.core.HttpHeaders;
 import org.junit.jupiter.api.Test;
@@ -15,7 +14,7 @@ import static io.restassured.RestAssured.given;
 import static org.junit.jupiter.api.Assertions.assertFalse;
 
 /**
- * The real client of the cache: cookie sessions of quarkus-authentication. Authentication runs on the event loop, so a
+ * The real client of the cache: the blocked sessions of quarkus-authentication. Authentication runs on the event loop, so a
  * cookie request that succeeds here proves the cache is read without blocking it.
  */
 @QuarkusTest
@@ -27,28 +26,25 @@ class CookieSessionOverRedisTest {
     RedisCacheConfig config;
 
     private static String cookieOf(Response response) {
-        HttpCookie cookie = HttpCookie.parse(response.header(HttpHeaders.SET_COOKIE)).get(0);
-        return cookie.getName() + "=" + cookie.getValue();
-    }
-
-    private static String cookieKeyOf(Response response) {
-        return HttpCookie.parse(response.header(HttpHeaders.SET_COOKIE)).get(0).getValue();
+        return response.headers().getValues(HttpHeaders.SET_COOKIE).stream()
+                .flatMap(header -> HttpCookie.parse("Set-Cookie: " + header).stream())
+                .filter(cookie -> cookie.getName().equals("auth-identifier"))
+                .map(cookie -> cookie.getName() + "=" + cookie.getValue())
+                .findFirst().orElseThrow();
     }
 
     @Test
-    void cookieSessionCreatedByABlockingEndpointAuthenticatesThroughRedis() {
+    void cookieLoginOfABlockingEndpointAuthenticatesWithRedis() {
         Response login = given().accept(ContentType.JSON).when().get("/session/login").then().statusCode(200).extract().response();
 
         given().header(HttpHeaders.COOKIE, cookieOf(login))
                 .when().get("/session/me")
                 .then().statusCode(200);
 
-        assertFalse(redis.hash(String.class).hgetall(config.keyPrefix() + ":cookie-session").isEmpty(),
-                "the cookie session must be stored in Redis");
     }
 
     @Test
-    void cookieSessionCreatedByAReactiveEndpointAuthenticatesThroughRedis() {
+    void cookieLoginOfAReactiveEndpointAuthenticatesWithRedis() {
         Response login = given().accept(ContentType.JSON).when().get("/session/login-async").then().statusCode(200).extract().response();
 
         given().header(HttpHeaders.COOKIE, cookieOf(login))
@@ -66,14 +62,18 @@ class CookieSessionOverRedisTest {
     }
 
     @Test
-    void cookieIsRejectedOnceItsSessionIsGoneFromRedis() {
+    void aLoggedOutSessionIsKeptInRedisAndRefused() {
         Response login = given().accept(ContentType.JSON).when().get("/session/login").then().statusCode(200).extract().response();
         String cookie = cookieOf(login);
-
         given().header(HttpHeaders.COOKIE, cookie).when().get("/session/me").then().statusCode(200);
 
-        KeyValueCacheUtils.removeCache("cookie-session", cookieKeyOf(login));
+        given().header(HttpHeaders.COOKIE, cookie).when().post("/session/logout").then().statusCode(204);
 
+        assertFalse(redis.hash(String.class).hgetall(config.keyPrefix() + ":suspended-tokens").isEmpty(),
+                "the blocked session must be stored in Redis");
         given().header(HttpHeaders.COOKIE, cookie).when().get("/session/me").then().statusCode(401);
+        given().header(HttpHeaders.AUTHORIZATION, "Bearer " + login.jsonPath().getString("access_token"))
+                .when().get("/session/me")
+                .then().statusCode(401);
     }
 }

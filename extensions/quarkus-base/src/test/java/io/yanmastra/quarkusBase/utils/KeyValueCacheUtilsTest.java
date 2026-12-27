@@ -199,12 +199,16 @@ class KeyValueCacheUtilsTest {
     }
 
     @Test
-    void aMissingValueIsNotKeptAsMissing() {
+    void aMissingValueIsRememberedForTheCheckInterval() throws InterruptedException {
+        KeyValueCacheUtils.configureHotCache(new HotCacheSettings(
+                Duration.ofMinutes(10), Duration.ofMillis(100), 20L * 1024 * 1024, Duration.ofMinutes(1)));
         KeyValueCacheUtils.registerStore(remote);
         KeyValueCacheUtils.registerHotCache(cache);
 
         assertNull(KeyValueCacheUtils.findCache(cache, "k"));
         remote.put(cache, "k", "v");
+        assertNull(KeyValueCacheUtils.findCache(cache, "k"), "still remembered as missing");
+        Thread.sleep(150);
         assertEquals("v", KeyValueCacheUtils.findCache(cache, "k"));
     }
 

@@ -3,6 +3,9 @@ package io.yanmastra.quarkus.rediscache.it;
 import io.smallrye.mutiny.Uni;
 import io.yanmastra.authentication.security.AuthenticationService;
 import io.yanmastra.authentication.utils.CookieSessionUtils;
+import io.yanmastra.authentication.security.UserPrincipal;
+import io.quarkus.security.identity.SecurityIdentity;
+import jakarta.ws.rs.POST;
 import jakarta.annotation.security.RolesAllowed;
 import jakarta.inject.Inject;
 import jakarta.ws.rs.GET;
@@ -18,6 +21,8 @@ public class SessionResource {
 
     @Inject
     AuthenticationService authenticationService;
+    @Inject
+    SecurityIdentity securityIdentity;
 
     /** Blocking endpoint: runs on a worker thread, so the blocking cache API is fine here. */
     @GET
@@ -25,7 +30,7 @@ public class SessionResource {
     @Produces(MediaType.APPLICATION_JSON)
     public Response login() {
         Map<String, Object> tokens = authenticationService.createAccessToken(new TestUser());
-        return Response.ok(tokens).cookie(CookieSessionUtils.createSessionCookie(tokens)).build();
+        return CookieSessionUtils.createSessionCookie(tokens, Response.ok(tokens)).build();
     }
 
     /** Reactive endpoint: runs on the event loop, so it must use the async API. */
@@ -34,7 +39,15 @@ public class SessionResource {
     @Produces(MediaType.APPLICATION_JSON)
     public Uni<Response> loginAsync() {
         return authenticationService.createAccessTokenAsync(new TestUser())
-                .map(tokens -> Response.ok(tokens).cookie(CookieSessionUtils.createSessionCookie(tokens)).build());
+                .map(tokens -> CookieSessionUtils.createSessionCookie(tokens, Response.ok(tokens)).build());
+    }
+
+    @POST
+    @Path("logout")
+    public Response logout() {
+        UserPrincipal principal = (UserPrincipal) securityIdentity.getPrincipal();
+        authenticationService.logout(principal.getUserId(), principal.getSessionState());
+        return CookieSessionUtils.removeSessionCookies(Response.noContent()).build();
     }
 
     @GET

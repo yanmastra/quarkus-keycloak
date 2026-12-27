@@ -5,6 +5,54 @@ Versions follow [Semantic Versioning](https://semver.org/).
 
 ---
 
+## [4.4.0] — 2026-12-27
+
+`quarkus-base` and `quarkus-authentication` 4.4.0; `quarkus-authorization`, `quarkus-microservices-common` and
+`quarkus-error-mail-notification` 4.3.2; `quarkus-media-file-manager` 1.0.6; `quarkus-redis-cache` 1.0.2;
+`quarkus-mcp-oauth` 0.1.1.
+
+### quarkus-authentication — new login flow (breaking)
+The cookie session is replaced by the standard access + refresh token with rotation. No server-side session is kept.
+
+- Access token 5 minutes, refresh token 3 hours from its issue and never past 7 days after login:
+  `security.jwt.access-token.lifetime`, `security.jwt.refresh-token.lifetime`,
+  `security.jwt.refresh-token.max-lifetime`. `mp.jwt.verify.clock.skew` is no longer the token lifetime
+- Both tokens are HttpOnly cookies (`auth-identifier`, `auth-refresh`) that expire with their token. A browser with an
+  expired access cookie is refreshed silently; an API client gets 401 and calls refresh
+- Access tokens carry `sid` and `auth_time`; `UserPrincipal.getSessionState()` returns `sid`
+- Logout and blocking keep a list per user in the key/value cache (`suspended-tokens`): `logout(userId, sessionId)`,
+  `logoutAll(userId)`, and their `*Async` variants. It is checked for every mechanism that accepts a token.
+  **When the list cannot be read, every request and refresh is refused**
+- `SecurityLifeCycleService.onResolveAuthorities(principal, authorities)`: new hook, may run on the event loop.
+  `onCreateAccessTokenPayload(userId)` is called at every refresh; return `null` to refuse, and give the payload the
+  same id as at login
+
+Upgrading an application:
+- `removeSession(sessionId)` / `logout(sessionId)` → `logout(userId, sessionId)`; `checkSession`, `getUserId` and
+  `getSessionFromRefreshToken` are removed
+- `createAccessToken(payload, expiredAt, issuer, sessionId, refreshToken)` →
+  `createAccessToken(payload, issuer, sessionId)`; a token lifetime cannot be chosen per call
+- `CookieSessionUtils.createSessionCookie(tokens)` (one cookie) → `createSessionCookie(tokens, responseBuilder)` or
+  `createSessionCookies(tokens)`; on logout, `removeSessionCookies(responseBuilder)`
+- `cookie.token.enabled` and the response key `cookie_token` are gone
+- Everyone has to log in once after the upgrade
+
+Check before upgrading:
+- **The access token must fit in a cookie (4 KB).** A browser drops a bigger one, the login then only works by
+  refreshing on every request, and a proxy with default buffers (nginx) answers 502 to the login. Keep long
+  permission lists out of the token and add them in `onResolveAuthorities`
+- An application that does not implement `onCreateAccessTokenPayload` has every refresh refused, so its browser
+  users are logged out after 5 minutes
+- Services that only verify tokens see a logout only if they share the cache (Redis); otherwise a logged-out token
+  works there until it expires (5 minutes)
+
+- Native image: the extension registers the run-time initialization the file cache needs
+  (`FileKeyValueCacheStore$RandomHolder`); an application's own `--initialize-at-run-time` for
+  `KeyValueCacheUtils$RandomHolder` can be removed
+
+### quarkus-base
+- The hot cache also remembers a key that was not found, for the check interval
+
 ## [4.3.1] / quarkus-media-file-manager 1.0.5 — unreleased
 
 ### quarkus-base

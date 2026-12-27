@@ -4,7 +4,7 @@
   <parent>
     <groupId>io.yanmastra</groupId>
     <artifactId>quarkus-mcp-oauth-parent</artifactId>
-    <version>0.1.0</version>
+    <version>0.1.1</version>
   </parent>
   <artifactId>quarkus-mcp-oauth-deployment</artifactId>
   <name>quarkus-mcp-oauth - Deployment</name>

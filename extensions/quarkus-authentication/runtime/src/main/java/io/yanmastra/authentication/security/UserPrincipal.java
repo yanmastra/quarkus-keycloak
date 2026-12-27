@@ -1,5 +1,11 @@
 package io.yanmastra.authentication.security;
 
+import io.quarkus.arc.Arc;
+import io.quarkus.arc.ArcContainer;
+import io.quarkus.arc.InstanceHandle;
+import io.yanmastra.authentication.service.SecurityLifeCycleService;
+import jakarta.json.JsonNumber;
+
 import com.fasterxml.jackson.annotation.JsonIgnore;
 import com.fasterxml.jackson.annotation.JsonInclude;
 import com.fasterxml.jackson.annotation.JsonIncludeProperties;
@@ -73,7 +79,7 @@ public class UserPrincipal extends DefaultJWTCallerPrincipal implements io.yanma
     public Set<String> getAuthorities() {
         if (authorities != null) return authorities;
 
-        authorities = new HashSet<>(super.getGroups());
+        Set<String> authorities = new HashSet<>(super.getGroups());
         Map<String, Object> claimMaps = claims.getClaimsMap();
 
         if (claimMaps.containsKey(permissions) && claimMaps.get(permissions) instanceof JsonArray arrPermissions) {
@@ -115,7 +121,20 @@ public class UserPrincipal extends DefaultJWTCallerPrincipal implements io.yanma
                 log.warn(e.getMessage(), new RuntimeException(e));
             }
         }
+        // assigned before the hook, so that a hook asking for the authorities again does not recurse
+        this.authorities = authorities;
+        resolveAuthorities(authorities);
         return authorities;
+    }
+
+    private void resolveAuthorities(Set<String> resolved) {
+        ArcContainer container = Arc.container();
+        if (container == null) return;
+        try (InstanceHandle<SecurityLifeCycleService> handle = container.instance(SecurityLifeCycleService.class)) {
+            if (handle.isAvailable()) handle.get().onResolveAuthorities(this, resolved);
+        } catch (Exception e) {
+            log.error("onResolveAuthorities failed: " + e.getMessage(), e);
+        }
     }
 
     @JsonProperty(tenantAccess)
@@ -129,16 +148,33 @@ public class UserPrincipal extends DefaultJWTCallerPrincipal implements io.yanma
         return Set.of();
     }
 
+    /** Id of the login session ({@code sid}); for tokens of other issuers, their {@code session_state}. */
     @JsonIgnore
     public String getSessionState() {
-        return claims.getClaimValueAsString(sessionState);
+        String sessionId = stringClaim(Constant.CLAIM_SESSION_ID);
+        return sessionId != null ? sessionId : stringClaim(sessionState);
+    }
+
+    /** When the user logged in, in epoch seconds, or {@code null} when the token does not say. */
+    @JsonIgnore
+    public Long getAuthTime() {
+        Object value = claims.getClaimValue(Constant.CLAIM_AUTH_TIME);
+        if (value instanceof Number number) return number.longValue();
+        if (value instanceof JsonNumber number) return number.longValue();
+        return null;
+    }
+
+    private String stringClaim(String name) {
+        Object value = claims.getClaimValue(name);
+        if (value == null) return null;
+        return value instanceof JsonString string ? string.getString() : value.toString();
     }
 
     @Override
     public boolean equals(Object obj) {
         if (obj == null) return false;
         if (!(obj instanceof UserPrincipal upObj)) return false;
-        return getUserId().equals(upObj.getUserId()) && getSessionState().equals(upObj.getSessionState());
+        return Objects.equals(getUserId(), upObj.getUserId()) && Objects.equals(getSessionState(), upObj.getSessionState());
     }
 
     @JsonIgnore

@@ -18,6 +18,8 @@ import java.util.function.Supplier;
  * and the next read loads it again.
  * <ul>
  *     <li>Only caches registered with {@link #register(String)} are kept in memory.</li>
+ *     <li>A key that the store does not have is remembered as absent for the check interval, see
+ *     {@link #isFreshAbsent}, so asking again does not reach the store.</li>
  *     <li>An entry is returned from memory while it is younger than the check interval; after that the caller reads
  *     the store again, so a change made by another instance is seen after at most one check interval.</li>
  *     <li>An entry not used for the idle TTL is removed by a sweep that runs during normal cache calls, at most once
@@ -110,32 +112,37 @@ public final class HotCache {
      * {@code null} (not registered, not in memory, or due for a check). A returned value counts as a use.
      */
     public String getFresh(String cacheName, String key) {
+        Entry entry = freshEntry(cacheName, key);
+        return entry == null ? null : entry.value;
+    }
+
+    /**
+     * @return {@code true} when the store was found not to have {@code key} within the check interval, so it does not
+     * need to be read again yet.
+     */
+    public boolean isFreshAbsent(String cacheName, String key) {
+        Entry entry = freshEntry(cacheName, key);
+        return entry != null && entry.value == null;
+    }
+
+    private Entry freshEntry(String cacheName, String key) {
         Bucket bucket = buckets.get(cacheName);
         if (bucket == null) return null;
         Entry entry = bucket.entries.get(key);
         if (entry == null) return null;
-
         long now = clock.getAsLong();
         if (now - entry.checkedAt >= settings.get().checkInterval().toNanos()) return null;
         entry.lastUsedAt = now;
-        return entry.value;
+        return entry;
     }
 
     /**
-     * Keeps a value just read from the store; {@code null} means the store no longer has it, so the copy is dropped.
+     * Keeps a value just read from the store; {@code null} means the store does not have it, which is remembered.
      * A copy written after {@code loadStartedAt} is newer than this read and is kept.
      */
     public void putLoaded(String cacheName, String key, String value, long loadStartedAt) {
         Bucket bucket = buckets.get(cacheName);
         if (bucket == null) return;
-        if (value == null) {
-            bucket.entries.computeIfPresent(key, (k, old) -> {
-                if (old.checkedAt - loadStartedAt > 0) return old;
-                bucket.bytes.addAndGet(-old.size);
-                return null;
-            });
-            return;
-        }
         store(bucket, key, value, loadStartedAt, false);
     }
 
@@ -183,7 +190,7 @@ public final class HotCache {
     }
 
     static long sizeOf(String key, String value) {
-        return 2L * (key.length() + value.length()) + ENTRY_OVERHEAD_BYTES;
+        return 2L * (key.length() + (value == null ? 0 : value.length())) + ENTRY_OVERHEAD_BYTES;
     }
 
     // --- clean-up ---

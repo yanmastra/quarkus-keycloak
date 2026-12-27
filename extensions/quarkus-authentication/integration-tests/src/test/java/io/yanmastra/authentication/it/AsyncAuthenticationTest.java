@@ -6,13 +6,9 @@ import io.restassured.response.Response;
 import jakarta.ws.rs.core.HttpHeaders;
 import org.junit.jupiter.api.Test;
 
-import java.net.HttpCookie;
 import java.util.Map;
 
 import static io.restassured.RestAssured.given;
-import static org.hamcrest.Matchers.emptyString;
-import static org.hamcrest.Matchers.equalTo;
-import static org.hamcrest.Matchers.not;
 
 /** The same session flows as the blocking API, driven through reactive (Uni) endpoints on the event loop. */
 @QuarkusTest
@@ -25,8 +21,7 @@ class AsyncAuthenticationTest {
     }
 
     private String cookieOf(Response response) {
-        HttpCookie cookie = HttpCookie.parse(response.header(HttpHeaders.SET_COOKIE)).get(0);
-        return cookie.getName() + "=" + cookie.getValue();
+        return TokenRefreshTest.pair(TokenRefreshTest.cookies(response), "auth-identifier");
     }
 
     @Test
@@ -62,27 +57,19 @@ class AsyncAuthenticationTest {
     }
 
     @Test
-    void sessionIsStoredCheckedAndRemovedAsync() {
-        String refreshToken = login().jsonPath().getString("refresh_token");
+    void asyncLogoutStopsTheSession() {
+        Response login = login();
+        String refreshToken = login.jsonPath().getString("refresh_token");
         Map<String, String> body = Map.of("refresh_token", refreshToken);
-
-        String userId = given().contentType(ContentType.JSON).body(body)
-                .when().post("/authentication/async/session")
-                .then().statusCode(200).body(not(emptyString())).extract().asString();
-
-        given().contentType(ContentType.JSON).body(body).queryParam("userId", userId)
-                .when().post("/authentication/async/session/check")
-                .then().statusCode(200).body(equalTo("true"));
-        given().contentType(ContentType.JSON).body(body).queryParam("userId", "someone-else")
-                .when().post("/authentication/async/session/check")
-                .then().statusCode(200).body(equalTo("false"));
 
         given().contentType(ContentType.JSON).body(body)
                 .when().post("/authentication/async/logout")
                 .then().statusCode(204);
-
+        given().header(HttpHeaders.AUTHORIZATION, "Bearer " + login.jsonPath().getString("access_token"))
+                .when().get("/authentication/user")
+                .then().statusCode(401);
         given().contentType(ContentType.JSON).body(body)
-                .when().post("/authentication/async/session")
-                .then().statusCode(204);
+                .when().post("/authentication/async/refresh")
+                .then().statusCode(401);
     }
 }
